@@ -1,0 +1,7 @@
+[test]
+timeout = 30000
+
+[fmt]
+printWidth = 80
+quoteProps = "preserve"
+embeddedLanguageFormatting = "off"

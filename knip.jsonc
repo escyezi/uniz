@@ -1,0 +1,13 @@
+{
+  "$schema": "./node_modules/knip/schema-jsonc.json",
+  "includeEntryExports": true,
+  "ignoreExportsUsedInFile": true,
+  "ignore": ["doc/**"],
+  "workspaces": {
+    "packages/zero": {
+      "includeEntryExports": false,
+      "entry": ["src/index.ts!"],
+      "project": ["src/**/*.ts!"],
+    },
+  },
+}

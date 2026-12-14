@@ -1,0 +1,5 @@
+/**
+ * `@escyezi/zero` Layer 2 public entry point (reserved for zero-dependency in-memory primitives).
+ * Re-exported through `src/index.ts` so external consumers import uniformly from `@escyezi/zero`.
+ */
+export {};

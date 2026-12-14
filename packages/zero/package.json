@@ -1,0 +1,19 @@
+{
+  "name": "@escyezi/zero",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "check": "bun check -p . && bun check -p test",
+    "arch": "sheriff verify",
+    "lint": "bun run check && bun run arch && oxlint --deny-warnings .",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@sheriff-arch/sheriff-core": "^0.21.1",
+    "typescript": "^6.0.3"
+  }
+}
