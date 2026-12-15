@@ -42,9 +42,10 @@
    - 单元 B 失败触发单元 A 的异步 `onDispose`（阻塞在 `rollbackGate.promise`）；
    - 挂起期间从外部并发探测 `host.phase()`（仍为 `"booting"`）、`host.shutdown()`（reject `INVALID_PHASE`）、`host.boot([])`（reject `INVALID_PHASE`）、`host.use()`（throw `INVALID_PHASE`）；
    - 放开 `rollbackGate.resolve()` 后，确认 `bootPromise` 抛出预期错误、宿主转为 `"stopped"`，之后 `host.shutdown()` 幂等 resolve。
-3. **纯同步 `boot()` 的立即完成边界**：
-   - 全部静态单元均为同步函数时，观测 `const p = host.boot(syncPlugins)` 调用返回当下 `host.phase()` 已变为 `"running"`；
-   - 在 `await p` 之前立即调用 `host.use(svc)` / `host.mount(dyn)` / `host.shutdown()`，验证行为完全一致且不出现中间态错乱。
+3. **纯同步 `boot()` 的 Promise 完成边界**：
+   - 全部静态单元均为同步函数时，`const p = host.boot(syncPlugins)` 仍返回 Promise；公开契约不保证调用返回当下已完成阶段迁移，重复 `boot()` 必须按当前阶段以 rejected Promise 拒绝；
+   - `await p` 后确认 `host.phase() === "running"`，随后调用 `host.use(svc)` / `host.mount(dyn)` / `host.shutdown()`，验证服务读取、动态挂载与停机行为一致且不出现中间态错乱；
+   - 同步回调返回当下的即时性由第 3.1 节的上下文撤销用例单独锁定。
 
 ### 3.3 `shutdown()` 并发与钩子内嵌套调用全矩阵
 1. **零静态钩子时的并发 `shutdown()`**：
