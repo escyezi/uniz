@@ -93,14 +93,34 @@ describe("@escyezi/zero zero-dependency boundary", () => {
     ]);
   });
 
-  test("public index exports exactly the 5 minimal runtime symbols", async () => {
-    const publicApi = await import("../../src/index.ts");
-    expect(Object.keys(publicApi).sort()).toEqual([
-      "ZeroError",
-      "createHost",
+  test("public index exports exactly the expected per-layer runtime symbols", async () => {
+    const [layer0Api, layer1Api, layer2Api, publicApi] = await Promise.all([
+      import("../../src/layer0/index.ts"),
+      import("../../src/layer1/index.ts"),
+      import("../../src/layer2/index.ts"),
+      import("../../src/index.ts"),
+    ]);
+
+    const expectedLayer0 = [
       "defineDynamicPlugin",
       "defineService",
       "defineStaticPlugin",
-    ]);
+    ];
+    const expectedLayer1 = ["ZeroError", "createHost"];
+    const expectedLayer2 = [
+      "ScopedError",
+      "createDerived",
+      "createScopedList",
+      "createScopedMap",
+      "defineKeyedRegistry",
+      "defineListRegistry",
+    ];
+
+    expect(Object.keys(layer0Api).sort()).toEqual(expectedLayer0);
+    expect(Object.keys(layer1Api).sort()).toEqual(expectedLayer1);
+    expect(Object.keys(layer2Api).sort()).toEqual(expectedLayer2);
+    expect(Object.keys(publicApi).sort()).toEqual(
+      [...expectedLayer0, ...expectedLayer1, ...expectedLayer2].sort(),
+    );
   });
 });
