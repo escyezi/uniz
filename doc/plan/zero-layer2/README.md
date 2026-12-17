@@ -1,7 +1,7 @@
 # `@escyezi/zero` Layer 2 总体规划
 
-状态：Step 1 已完成；Step 2 方向已收敛（待进入时细化），其余候选模块待逐项讨论确认  
-日期：2026-12-15  
+状态：Step 1、Step 2 已完成；其余候选模块待逐项讨论确认  
+日期：2026-12-18  
 目标包：`packages/zero`（`@escyezi/zero`）
 
 ---
@@ -58,19 +58,14 @@
 
 ## 4. 模块路线与当前状态
 
-当前先落地 **Step 1（基础作用域数据结构 + 懒派生缓存 + 声明式单令牌注册表）**；**Step 2（直通串联管道）** 方向已基本对齐，待 Step 1 完成后单独细化方案；其余模块列为**候选池**，后续逐项讨论边界与必要性。
+**Step 1（基础作用域数据结构 + 懒派生缓存 + 声明式单令牌注册表）** 与 **Step 2（直通串联管道）** 均已完成落地与验收；其余模块列为**候选池**，后续逐项讨论边界与必要性。
 
 ### 已确认实施
 
 | 阶段 | 子模块路径 | 内容范围 | 状态 | 详细计划 |
 | --- | --- | --- | --- | --- |
 | **Step 1** | `src/layer2/scoped/` + `src/layer2/derived/` | 2 个底层容器（`createScopedMap` / `createScopedList`）+ 2 个声明式单令牌注册表（`defineKeyedRegistry` / `defineListRegistry`）+ `ScopedError` + 独立面向 `Versioned` 的懒派生原语（`createDerived` / `DerivedValue` / `Versioned`） | **已完成** | [step1-scoped.md](./step1-scoped.md) / [step1-scoped-review.md](./step1-scoped-review.md) / [step1-scoped-review2.md](./step1-scoped-review2.md) / [step1-scoped-review3.md](./step1-scoped-review3.md) |
-
-### 下一阶段拟定方向（Step 1 完成后细化）
-
-| 阶段 | 拟定路径 | 方向与核心原则 |
-| --- | --- | --- |
-| **Step 2** | `src/layer2/pipeline/` | 基于 Step 1 `ScopedList` 的**无隐藏缓冲直通串联管道**（`createPipeline` / `definePipeline`，洋葱拦截链模式）：支持改写输入、短路拦截、包裹输出与原生透传返回值/`AbortSignal`/异常栈；每次流转取节点快照，动态插件卸载同步摘除节点而不撕裂在途请求；与“横向按需能力走 `KeyedRegistry` / Service”明确分工（不将 DB/工具/RPC 硬塞进管道） |
+| **Step 2** | `src/layer2/pipeline/` | 基于 `ScopedList` 的纯异步无隐藏缓冲直通串联管道（`createPipeline` / `definePipeline` / `passthrough` / `PipelineError`）：显式 `next(input)` 至多一次与结算后防迟到调用、调用期传入 `terminal`、快照隔离不撕裂在途请求，并同步补强 `oxlint` 的 `import/no-cycle` 运行时环路门禁 | **已完成** | [step2-pipeline.md](./step2-pipeline.md) / [step2-pipeline-review.md](./step2-pipeline-review.md) |
 
 ### 其余候选模块（待讨论确认，暂不预承诺实现）
 
@@ -87,7 +82,7 @@
 
 ## 5. 每阶段通用退出标准（DoD）
 
-1. **架构与依赖零违规**：`bun run lint` 全绿（含 `bun fmt --check`、`bun check`、`sheriff verify`、`oxlint --deny-warnings`、`knip-bun --production`）。
+1. **架构与依赖零违规**：`bun run lint` 全绿（含 `bun fmt --check`、`bun check`、`sheriff verify`、`oxlint --import-plugin -D import/no-cycle --deny-warnings`、`knip-bun --production`）。
 2. **测试覆盖完备**：补齐 `packages/zero/test/layer2/<module>_test.ts` 并更新边界测试，`bun run test` 全部通过。
 3. **契约文档同步**：同步更新 `packages/zero/src/layer2/README.md` 及公开 API 的 JSDoc（含 `@throws`）。
 4. **最小表面复核**：复查新增公开导出，确保零冗余抽象、零内部泄漏、零实现耦合测试。

@@ -108,12 +108,16 @@ describe("@escyezi/zero zero-dependency boundary", () => {
     ];
     const expectedLayer1 = ["ZeroError", "createHost"];
     const expectedLayer2 = [
+      "PipelineError",
       "ScopedError",
       "createDerived",
+      "createPipeline",
       "createScopedList",
       "createScopedMap",
       "defineKeyedRegistry",
       "defineListRegistry",
+      "definePipeline",
+      "passthrough",
     ];
 
     expect(Object.keys(layer0Api).sort()).toEqual(expectedLayer0);
