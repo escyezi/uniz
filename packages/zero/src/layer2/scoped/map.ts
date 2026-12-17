@@ -1,13 +1,12 @@
 import type { DisposeScope } from "../../layer0/index.ts";
-import { createDuplicateKeyError, createKeyNotFoundError } from "./errors.ts";
-import type { ScopedEntry } from "./list.ts";
 import {
-  assertDefinedValue,
   type ValidatedScope,
-  validateOptionalLabel,
   validateOptionalOptions,
   validateScope,
-} from "./validate.ts";
+} from "../_internal/index.ts";
+import { createDuplicateKeyError, createKeyNotFoundError } from "./errors.ts";
+import type { ScopedEntry } from "./list.ts";
+import { assertDefinedValue, validateOptionalLabel } from "./validate.ts";
 
 /** Frozen keyed entry stored inside a `ScopedMap`. */
 export interface ScopedMapEntry<K, V> extends ScopedEntry<V> {

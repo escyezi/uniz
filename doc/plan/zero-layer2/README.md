@@ -1,6 +1,6 @@
 # `@escyezi/zero` Layer 2 总体规划
 
-状态：Step 1、Step 2 已完成；其余候选模块待逐项讨论确认  
+状态：Step 1、Step 2、Step 3 已完成；其余候选模块待逐项讨论确认  
 日期：2026-12-18  
 目标包：`packages/zero`（`@escyezi/zero`）
 
@@ -28,7 +28,7 @@
    - `packages/zero/package.json` 维持 `dependencies` / `peerDependencies` / `optionalDependencies` 全空；
    - `src/layer2/**` 仅允许使用标准 ESNext / Web API（遵循 `tsconfig.json` 的 `lib: ["ESNext", "WebWorker"]` 与 `types: []`），禁止引入任何第三方包及 `node:*` / `bun:*`。
 2. **仅消费下层公开门面**：
-   - Layer 2 只能从 `../../layer0/index.ts`、`../../layer1/index.ts` 以及同层其他子模块的 `../<module>/index.ts` 导入，严禁深导内部文件；
+   - Layer 2 子模块只能从 `../../layer0/index.ts`、`../../layer1/index.ts`、`../_internal/index.ts` 以及同层其他子模块的 `../<module>/index.ts` 导入，严禁深导内部文件；`_internal` 仅允许依赖 `../../layer0/index.ts` 且禁止通过 `src/layer2/index.ts` 对外重导出；
    - 严禁反向导入包根 `src/index.ts`。
 3. **不反向污染 Layer 0 / Layer 1**：
    - `layer0`（`noDependencies`）与 `layer1`（仅依赖 `layer:0`）绝不依赖 `layer2`；
@@ -43,7 +43,7 @@
 
 1. **API 形态：无状态声明蓝图 + 纯内存工厂，多 `Host` 完全隔离**
    - 底层容器延续 Layer 1 `createHost(): Host` 风格，以工厂函数返回封闭接口实例（`createScopedMap` / `createScopedList`）；
-   - 声明式注册表（`defineKeyedRegistry` / `defineListRegistry`）与后续声明式管道（`definePipeline`）仅生成无状态蓝图与单个 `ServiceDefinition` 令牌，真实实例在 `attach(boot)` 时按 `Host` 独立创建，绝不持有模块级全局可变状态。
+   - 声明式注册表（`defineKeyedRegistry` / `defineListRegistry`）、声明式管道（`definePipeline`）与声明式事件总线（`defineEventBus`）仅生成无状态蓝图与单个 `ServiceDefinition` 令牌，真实实例在 `attach(boot)` 时按 `Host` 独立创建，绝不持有模块级全局可变状态。
 2. **单令牌 + 静态原生 `deps`，保持零魔法**
    - 每个声明式注册表/管道只对应 **1 个** `ServiceDefinition`（`*.service`），在 `host.inspect()` 与依赖图中保持单节点整洁，不人为拆成无真实隔离效力的双令牌；
    - 静态插件统一走 Layer 0 原生 `boot.run` / `boot.provide` + `deps`，不叠加额外的静态注册语法糖；动态插件提供基于 `MountContext` 的一行便捷方法（如 `register` / `add` / `use`）。
@@ -58,7 +58,7 @@
 
 ## 4. 模块路线与当前状态
 
-**Step 1（基础作用域数据结构 + 懒派生缓存 + 声明式单令牌注册表）** 与 **Step 2（直通串联管道）** 均已完成落地与验收；其余模块列为**候选池**，后续逐项讨论边界与必要性。
+**Step 1（基础作用域数据结构 + 懒派生缓存 + 声明式单令牌注册表）**、**Step 2（直通串联管道）** 与 **Step 3（多主题类型化事件总线 + 内部共享层 `_internal`）** 均已完成落地与验收；其余模块列为**候选池**，后续逐项讨论边界与必要性。
 
 ### 已确认实施
 
@@ -66,6 +66,7 @@
 | --- | --- | --- | --- | --- |
 | **Step 1** | `src/layer2/scoped/` + `src/layer2/derived/` | 2 个底层容器（`createScopedMap` / `createScopedList`）+ 2 个声明式单令牌注册表（`defineKeyedRegistry` / `defineListRegistry`）+ `ScopedError` + 独立面向 `Versioned` 的懒派生原语（`createDerived` / `DerivedValue` / `Versioned`） | **已完成** | [step1-scoped.md](./step1-scoped.md) / [step1-scoped-review.md](./step1-scoped-review.md) / [step1-scoped-review2.md](./step1-scoped-review2.md) / [step1-scoped-review3.md](./step1-scoped-review3.md) |
 | **Step 2** | `src/layer2/pipeline/` | 基于 `ScopedList` 的纯异步无隐藏缓冲直通串联管道（`createPipeline` / `definePipeline` / `passthrough` / `PipelineError`）：显式 `next(input)` 至多一次与结算后防迟到调用、调用期传入 `terminal`、快照隔离不撕裂在途请求，并同步补强 `oxlint` 的 `import/no-cycle` 运行时环路门禁 | **已完成** | [step2-pipeline.md](./step2-pipeline.md) / [step2-pipeline-review.md](./step2-pipeline-review.md) |
+| **Step 3** | `src/layer2/event_bus/` + `src/layer2/_internal/` | 基于 `ScopedList` 的纯异步串行多主题类型化事件总线（`createEventBus` / `defineEventBus` / `EventBusError` / `EventSubscriber`）：原生支持静态（`BootContext`）与动态（`MountContext`）双侧订阅、快照隔离、聚合抛错与可选 `onError` 故障隔离、零泄漏空桶自动回收；同步抽离 `src/layer2/_internal/`（`layer:2:internal` Sheriff 门禁）供 `scoped`、`pipeline`、`event_bus` 复用 | **已完成** | [step3-event-bus.md](./step3-event-bus.md) / [step3-event-bus-review.md](./step3-event-bus-review.md) |
 
 ### 其余候选模块（待讨论确认，暂不预承诺实现）
 
@@ -73,7 +74,6 @@
 
 | 候选方向 | 预估路径 | 待讨论的核心问题 |
 | --- | --- | --- |
-| 类型化事件总线 | `src/layer2/event_bus/` | 基于 `ScopedList` 的 1 对多旁路广播（与串联 `Pipeline` 互补：扇出通知 vs 串联加工）；发布期异常隔离策略与同步/异步边界 |
 | 应用开闸与排空生命周期 | `src/layer2/lifecycle/` | 单阶段还是多阶段停机（`stopAdmission` / `stop`）；是否过于贴近特定应用架构 |
 | 异步后台任务托管 | `src/layer2/supervisor/` | 动态插件同步 `onDispose` 与异步排空断层的最小解法；是否需要内置周期调度与时钟 seam |
 | 动态插件控制面 | `src/layer2/control_plane/` | `hotSwap` 回退策略与故障隔离批量挂载是否适合收敛为通用抽象，还是保留在业务宿主层 |

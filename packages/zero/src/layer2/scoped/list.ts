@@ -1,5 +1,6 @@
 import type { DisposeScope } from "../../layer0/index.ts";
-import { assertDefinedValue, validateScope } from "./validate.ts";
+import { validateScope } from "../_internal/index.ts";
+import { assertDefinedValue } from "./validate.ts";
 
 /** Frozen entry stored inside a `ScopedList`. */
 export interface ScopedEntry<V> {

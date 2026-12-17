@@ -108,12 +108,15 @@ describe("@escyezi/zero zero-dependency boundary", () => {
     ];
     const expectedLayer1 = ["ZeroError", "createHost"];
     const expectedLayer2 = [
+      "EventBusError",
       "PipelineError",
       "ScopedError",
       "createDerived",
+      "createEventBus",
       "createPipeline",
       "createScopedList",
       "createScopedMap",
+      "defineEventBus",
       "defineKeyedRegistry",
       "defineListRegistry",
       "definePipeline",

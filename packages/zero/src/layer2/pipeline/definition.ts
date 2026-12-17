@@ -5,6 +5,11 @@ import {
   type ServiceDefinition,
 } from "../../layer0/index.ts";
 import {
+  provideService,
+  readFromMount,
+  validateTrimmedString,
+} from "../_internal/index.ts";
+import {
   createPipeline,
   type Pipeline,
   type PipelineMiddleware,
@@ -40,62 +45,13 @@ export interface PipelineDefinition<I, O = I> {
   use(ctx: MountContext): Pipeline<I, O>;
 }
 
-function validateId(id: unknown): string {
-  if (typeof id !== "string" || id.length === 0 || id.trim() !== id) {
-    throw new TypeError(
-      "definePipeline(): id must be a non-empty string without leading or trailing whitespace.",
-    );
-  }
-  return id;
-}
-
-function provideService<T>(
-  boot: unknown,
-  service: ServiceDefinition<T>,
-  create: () => T,
-  context: string,
-): void {
-  if (typeof boot !== "object" || boot === null) {
-    throw new TypeError(`${context}: boot must be a non-null object.`);
-  }
-  const provide = (boot as Record<string, unknown>)["provide"];
-  if (typeof provide !== "function") {
-    throw new TypeError(`${context}: boot.provide must be a function.`);
-  }
-  (
-    provide as (
-      this: BootRegisterContext,
-      svc: ServiceDefinition<T>,
-      spec: { readonly create: () => T },
-    ) => void
-  ).call(boot as BootRegisterContext, service, { create });
-}
-
-function readFromMount<T>(
-  ctx: unknown,
-  service: ServiceDefinition<T>,
-  context: string,
-): T {
-  if (typeof ctx !== "object" || ctx === null) {
-    throw new TypeError(`${context}: ctx must be a non-null object.`);
-  }
-  const useFn = (ctx as Record<string, unknown>)["use"];
-  if (typeof useFn !== "function") {
-    throw new TypeError(`${context}: ctx.use must be a function.`);
-  }
-  return (useFn as (this: MountContext, svc: ServiceDefinition<T>) => T).call(
-    ctx as MountContext,
-    service,
-  );
-}
-
 /**
  * Defines a stateless, single-token static pipeline service backed by `createPipeline`.
  *
  * @throws {TypeError} When `id` is not a non-empty trimmed string.
  */
 export function definePipeline<I, O = I>(id: string): PipelineDefinition<I, O> {
-  const validatedId = validateId(id);
+  const validatedId = validateTrimmedString(id, "id", "definePipeline()");
   const service = defineService<Pipeline<I, O>>(validatedId);
 
   return Object.freeze({
