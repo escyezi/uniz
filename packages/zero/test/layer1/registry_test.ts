@@ -267,4 +267,38 @@ describe("layer1 service registry", () => {
     expectZeroError(() => reg.getRequired(svc, "ctx"), "INVALID_PHASE");
     expectZeroError(() => reg.getOptional(svc, "ctx"), "INVALID_PHASE");
   });
+
+  test("listServices returns empty while writable or cleared and deeply frozen metadata in bind order while frozen", () => {
+    const reg = createServiceRegistry();
+    const svcA = defineService<string>("core:a");
+    const svcB = defineService<string>("core:b");
+
+    expect(reg.listServices()).toEqual([]);
+    expect(Object.isFrozen(reg.listServices())).toBe(true);
+
+    reg.bind({ service: svcA, serviceId: svcA.id, pluginId: "p1", value: "a" });
+    reg.bind({ service: svcB, serviceId: svcB.id, pluginId: "p2", value: "b" });
+    // Writable phase hides uncommitted bindings.
+    expect(reg.listServices()).toEqual([]);
+
+    reg.freeze();
+    const frozenList = reg.listServices();
+    expect(frozenList).toEqual([
+      { serviceId: "core:a", pluginId: "p1" },
+      { serviceId: "core:b", pluginId: "p2" },
+    ]);
+    expect(Object.isFrozen(frozenList)).toBe(true);
+    for (const item of frozenList) {
+      expect(Object.isFrozen(item)).toBe(true);
+    }
+
+    reg.clear();
+    expect(reg.listServices()).toEqual([]);
+
+    // Empty frozen registry also returns frozen empty list.
+    const emptyReg = createServiceRegistry();
+    emptyReg.freeze();
+    expect(emptyReg.listServices()).toEqual([]);
+    expect(Object.isFrozen(emptyReg.listServices())).toBe(true);
+  });
 });

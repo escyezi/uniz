@@ -10,6 +10,7 @@ import {
 import { createDisposeError, type DisposeFailure } from "./errors.ts";
 import {
   createHostEventEmitter,
+  type DynamicPluginSnapshot,
   type HostEventEmitter,
   type HostOptions,
   type HostSnapshot,
@@ -20,17 +21,15 @@ import { createServiceRegistry } from "./registry.ts";
 import { createStaticRuntime } from "./static_runtime.ts";
 
 export type {
-  ActiveOperationSnapshot,
   BootDepSnapshot,
   BootOptDepSnapshot,
   BootUnitDescriptor,
-  BootUnitSnapshot,
-  BootUnitStatus,
   DynamicPluginSnapshot,
   HostEvent,
   HostOptions,
   HostSnapshot,
   ServiceSnapshot,
+  StaticUnitIdentity,
 } from "./observer.ts";
 export type { HostPhase } from "./phase.ts";
 
@@ -45,10 +44,12 @@ export interface Host {
   phase(): HostPhase;
 
   /**
-   * Returns a deeply frozen, JSON-serializable snapshot of host phase, static plugins,
-   * planned/active boot units, service metadata, mounted dynamic plugins, and any active operation.
-   * Never exposes `ServiceDefinition` object references or service instances, and is safe to call in all phases
-   * (including inside `onEvent` / `onEventError` observer callbacks).
+   * Returns a deeply frozen, JSON-serializable snapshot of committed host state:
+   * phase, active static plugins, frozen static services, and currently mounted dynamic plugins.
+   * `boot()` is atomic with respect to `inspect()`: `staticPlugins` and `services` stay empty
+   * until static boot succeeds and freezes the service binding table.
+   * Never exposes `ServiceDefinition` object references or service instances, and is safe to call
+   * in all phases (including inside `onEvent` / `onEventError` observer callbacks).
    */
   inspect(): HostSnapshot;
 
@@ -115,6 +116,10 @@ export interface Host {
   shutdown(): Promise<void>;
 }
 
+const EMPTY_DYNAMIC_PLUGINS: readonly DynamicPluginSnapshot[] = Object.freeze(
+  [],
+);
+
 /**
  * Creates an isolated `@escyezi/zero` Layer 1 in-memory runtime `Host`.
  *
@@ -137,6 +142,9 @@ export function createHost(options?: HostOptions): Host {
   });
   const registry = createServiceRegistry();
   const staticRuntime = createStaticRuntime(registry, emit);
+  // Keep this callback in `createHost` scope so `dynamicRuntime` never retains `boot(staticPlugins)` arguments.
+  const isReservedStaticPluginId = (id: string): boolean =>
+    staticRuntime.hasPluginId(id);
   let dynamicRuntime: DynamicRuntime | null = null;
 
   return {
@@ -145,19 +153,13 @@ export function createHost(options?: HostOptions): Host {
     },
 
     inspect(): HostSnapshot {
-      const staticSnap = staticRuntime.inspect();
-      const dynamicSnap = dynamicRuntime?.inspect();
-      const activeOperation =
-        dynamicSnap?.activeOperation ?? staticSnap.activeOperation;
       return Object.freeze({
         phase: phase.phase(),
-        staticPlugins: staticSnap.staticPlugins,
-        bootUnits: staticSnap.bootUnits,
-        services: staticSnap.services,
-        dynamicPlugins: dynamicSnap
-          ? dynamicSnap.dynamicPlugins
-          : Object.freeze([]),
-        ...(activeOperation !== undefined ? { activeOperation } : {}),
+        staticPlugins: staticRuntime.pluginIds(),
+        services: registry.listServices(),
+        dynamicPlugins: dynamicRuntime
+          ? dynamicRuntime.pluginSnapshots()
+          : EMPTY_DYNAMIC_PLUGINS,
       });
     },
 
@@ -189,7 +191,7 @@ export function createHost(options?: HostOptions): Host {
           await staticRuntime.boot(input as readonly StaticPluginDefinition[]);
           dynamicRuntime = createDynamicRuntime(
             registry,
-            (id) => staticRuntime.hasPluginId(id),
+            isReservedStaticPluginId,
             emit,
           );
         },

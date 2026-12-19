@@ -616,12 +616,6 @@ export function assertAllInvariants(
       `inspect().phase "${inspectSnap.phase}" !== host.phase() "${actualPhase}"`,
     );
   }
-  if (inspectSnap.activeOperation !== undefined) {
-    oracle.fail(
-      "INSPECT_SNAPSHOT",
-      `Quiescent phase "${actualPhase}" still reports activeOperation "${inspectSnap.activeOperation.kind}"`,
-    );
-  }
   const inspectDynIds = inspectSnap.dynamicPlugins.map((d) => d.pluginId);
   const oracleDynIds = oracle.mounted.map((m) => m.id);
   if (
@@ -651,7 +645,6 @@ export function assertAllInvariants(
     }
   } else if (
     inspectSnap.staticPlugins.length !== 0 ||
-    inspectSnap.bootUnits.length !== 0 ||
     inspectSnap.services.length !== 0 ||
     inspectSnap.dynamicPlugins.length !== 0
   ) {

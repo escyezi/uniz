@@ -8,12 +8,9 @@ export {
   type ZeroErrorOptions,
 } from "./errors.ts";
 export {
-  type ActiveOperationSnapshot,
   type BootDepSnapshot,
   type BootOptDepSnapshot,
   type BootUnitDescriptor,
-  type BootUnitSnapshot,
-  type BootUnitStatus,
   createHost,
   type DynamicPluginSnapshot,
   type Host,
@@ -22,4 +19,5 @@ export {
   type HostPhase,
   type HostSnapshot,
   type ServiceSnapshot,
+  type StaticUnitIdentity,
 } from "./host.ts";

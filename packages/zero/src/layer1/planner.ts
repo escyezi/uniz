@@ -1,9 +1,5 @@
 import type { AnyServiceDefinition, BootContext } from "../layer0/index.ts";
 import { ZeroError } from "./errors.ts";
-import {
-  type BootUnitDescriptor,
-  freezeBootUnitDescriptor,
-} from "./observer.ts";
 import type { DepSnapshot } from "./validate.ts";
 
 /** Boot-graph node representing a `boot.provide(service, spec)` declaration. */
@@ -34,23 +30,17 @@ export interface RunUnit {
 /** Node in the static boot dependency graph. */
 export type BootUnit = ProvideUnit | RunUnit;
 
-/** Planned static boot unit paired with its pure-data, reference-free descriptor. */
-export interface PlannedBootUnit {
-  readonly unit: BootUnit;
-  readonly descriptor: BootUnitDescriptor;
-}
-
 /**
  * Purely validates static boot-unit graph dependencies (provider ref/id uniqueness,
  * per-plugin `boot.run` name uniqueness, required dependency completeness, and effective
  * graph acyclicity including registered `optDeps`) and returns a deterministic forward
- * topological execution order paired with pure-data unit descriptors.
+ * topological execution order.
  *
  * @throws {ZeroError} With `DUPLICATE_SERVICE`, `DUPLICATE_RUN`, `MISSING_DEPENDENCY`, or `DEPENDENCY_CYCLE`.
  */
 export function planStaticBoot(
   units: readonly BootUnit[],
-): readonly PlannedBootUnit[] {
+): readonly BootUnit[] {
   const providerByRef = new Map<AnyServiceDefinition, ProvideUnit>();
   const providerById = new Map<string, ProvideUnit>();
   const runNamesByPlugin = new Map<string, Set<string>>();
@@ -109,7 +99,6 @@ export function planStaticBoot(
 
   // Resolve effective dependency edges upfront: all `deps` plus registered `optDeps`.
   const edges = new Map<BootUnit, readonly ProvideUnit[]>();
-  const descriptors = new Map<BootUnit, BootUnitDescriptor>();
   for (const unit of units) {
     const upstreams: ProvideUnit[] = [];
     const seen = new Set<ProvideUnit>();
@@ -153,53 +142,20 @@ export function planStaticBoot(
     }
 
     // Unregistered optDeps (including same-id different-ref tokens) are silently ignored to preserve private service isolation.
-    const optDepSnapshots = unit.optDeps.map(([key, dep]) => {
+    for (const [, dep] of unit.optDeps) {
       const upstream = providerByRef.get(dep.ref);
       if (upstream && !seen.has(upstream)) {
         seen.add(upstream);
         upstreams.push(upstream);
       }
-      return {
-        key,
-        serviceId: dep.id,
-        resolved: upstream !== undefined,
-      };
-    });
+    }
 
     edges.set(unit, upstreams);
-    descriptors.set(
-      unit,
-      freezeBootUnitDescriptor(
-        unit.kind === "provide"
-          ? {
-              kind: "provide",
-              pluginId: unit.pluginId,
-              serviceId: unit.serviceId,
-              label: unit.label,
-              deps: unit.deps.map(([key, dep]) => ({
-                key,
-                serviceId: dep.id,
-              })),
-              optDeps: optDepSnapshots,
-            }
-          : {
-              kind: "run",
-              pluginId: unit.pluginId,
-              runName: unit.runName,
-              label: unit.label,
-              deps: unit.deps.map(([key, dep]) => ({
-                key,
-                serviceId: dep.id,
-              })),
-              optDeps: optDepSnapshots,
-            },
-      ),
-    );
   }
 
   const visitState = new Map<BootUnit, 0 | 1 | 2>();
   const stack: BootUnit[] = [];
-  const order: PlannedBootUnit[] = [];
+  const order: BootUnit[] = [];
 
   const visit = (unit: BootUnit): void => {
     const state = visitState.get(unit) ?? 0;
@@ -227,7 +183,7 @@ export function planStaticBoot(
 
     stack.pop();
     visitState.set(unit, 2);
-    order.push({ unit, descriptor: descriptors.get(unit)! });
+    order.push(unit);
   };
 
   for (const unit of units) {

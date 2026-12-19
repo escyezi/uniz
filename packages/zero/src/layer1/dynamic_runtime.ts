@@ -5,12 +5,7 @@ import {
   wrapRollbackError,
   ZeroError,
 } from "./errors.ts";
-import {
-  type ActiveOperationSnapshot,
-  type DynamicPluginSnapshot,
-  freezeActiveOperation,
-  type HostEventEmitter,
-} from "./observer.ts";
+import type { DynamicPluginSnapshot, HostEventEmitter } from "./observer.ts";
 import type { ReadonlyServiceRegistry } from "./registry.ts";
 import {
   createMountScope,
@@ -27,17 +22,15 @@ import {
 /** Monotonic lifecycle phase of `DynamicRuntime`. */
 export type DynamicRuntimePhase = "active" | "disposing" | "disposed";
 
-/** Pure-data observability projection of `DynamicRuntime`. */
-export interface DynamicRuntimeSnapshot {
-  readonly dynamicPlugins: readonly DynamicPluginSnapshot[];
-  readonly activeOperation?: ActiveOperationSnapshot;
-}
-
 interface MountedDynamicPlugin {
   readonly plugin: DynamicPluginDefinition;
   readonly id: string;
   readonly hooks: readonly SyncDisposeHook[];
 }
+
+const EMPTY_DYNAMIC_SNAPSHOTS: readonly DynamicPluginSnapshot[] = Object.freeze(
+  [],
+);
 
 /**
  * Manages the synchronous dynamic plugin lifecycle (`active -> disposing -> disposed`):
@@ -51,8 +44,8 @@ export interface DynamicRuntime {
   /** Returns the number of currently mounted dynamic plugins. */
   mountedCount(): number;
 
-  /** Returns a deeply frozen pure-data snapshot of mounted dynamic plugins and active work. */
-  inspect(): DynamicRuntimeSnapshot;
+  /** Returns a deeply frozen pure-data list of currently mounted dynamic plugins in mount order. */
+  pluginSnapshots(): readonly DynamicPluginSnapshot[];
 
   /**
    * Synchronously mounts a single dynamic plugin, rolling back its hooks on failure.
@@ -103,7 +96,6 @@ export function createDynamicRuntime(
   let busy = false;
   const mounted = new Map<DynamicPluginDefinition, MountedDynamicPlugin>();
   const mountedIds = new Set<string>();
-  let activeOperation: ActiveOperationSnapshot | undefined;
 
   const runExclusive = <T>(operation: string, fn: () => T): T => {
     if (currentPhase !== "active") {
@@ -132,33 +124,22 @@ export function createDynamicRuntime(
     entry: MountedDynamicPlugin,
     reason: "unmount" | "rollback" | "shutdown",
   ): DynamicDisposeFailure[] => {
-    const prevActive = activeOperation;
-    activeOperation = {
-      kind: "dynamic_unmount",
+    emit?.({
+      type: "dynamic:unmount:start",
       pluginId: entry.id,
       reason,
-    };
-    try {
-      emit?.({
-        type: "dynamic:unmount:start",
-        pluginId: entry.id,
-        reason,
-        hookCount: entry.hooks.length,
-      });
-      mounted.delete(entry.plugin);
-      mountedIds.delete(entry.id);
-      const failures = runSyncDisposeHooks(entry.hooks, entry.id);
-      activeOperation = prevActive;
-      emit?.({
-        type: "dynamic:unmount:end",
-        pluginId: entry.id,
-        reason,
-        failures,
-      });
-      return failures;
-    } finally {
-      activeOperation = prevActive;
-    }
+      hookCount: entry.hooks.length,
+    });
+    mounted.delete(entry.plugin);
+    mountedIds.delete(entry.id);
+    const failures = runSyncDisposeHooks(entry.hooks, entry.id);
+    emit?.({
+      type: "dynamic:unmount:end",
+      pluginId: entry.id,
+      reason,
+      failures,
+    });
+    return failures;
   };
 
   const mountBatch = (
@@ -221,67 +202,56 @@ export function createDynamicRuntime(
     const batchMounted: MountedDynamicPlugin[] = [];
     for (const vp of validated) {
       const scope = createMountScope(vp.id, registry);
-      activeOperation = {
-        kind: "dynamic_mount",
+      emit?.({
+        type: "dynamic:mount:start",
         pluginId: vp.id,
         batch,
-      };
+      });
       try {
-        emit?.({
-          type: "dynamic:mount:start",
-          pluginId: vp.id,
-          batch,
-        });
         try {
-          try {
-            const result: unknown = vp.fn(scope.ctx);
-            assertNotThenable(result, `Dynamic plugin "${vp.id}" mount()`, {
-              pluginId: vp.id,
-            });
-          } finally {
-            scope.revoke();
-          }
-        } catch (primaryError) {
-          const ownFailures = runSyncDisposeHooks(scope.hooks, vp.id);
-          activeOperation = undefined;
-          emit?.({
-            type: "dynamic:mount:end",
+          const result: unknown = vp.fn(scope.ctx);
+          assertNotThenable(result, `Dynamic plugin "${vp.id}" mount()`, {
             pluginId: vp.id,
-            batch,
-            ok: false,
-            error: primaryError,
-            rollbackFailures: ownFailures,
           });
-          const allFailures: DynamicDisposeFailure[] = [...ownFailures];
-          for (let i = batchMounted.length - 1; i >= 0; i--) {
-            allFailures.push(...detach(batchMounted[i]!, "rollback"));
-          }
-          const failureOp =
-            mode === "mount"
-              ? `mount("${vp.id}")`
-              : `mountAll() at plugin "${vp.id}"`;
-          throw wrapRollbackError(failureOp, primaryError, allFailures);
+        } finally {
+          scope.revoke();
         }
-
-        const entry: MountedDynamicPlugin = {
-          plugin: vp.ref,
-          id: vp.id,
-          hooks: scope.hooks,
-        };
-        mounted.set(vp.ref, entry);
-        mountedIds.add(vp.id);
-        batchMounted.push(entry);
-        activeOperation = undefined;
+      } catch (primaryError) {
+        const ownFailures = runSyncDisposeHooks(scope.hooks, vp.id);
         emit?.({
           type: "dynamic:mount:end",
           pluginId: vp.id,
           batch,
-          ok: true,
-          disposeHookCount: scope.hooks.length,
+          ok: false,
+          error: primaryError,
+          rollbackFailures: ownFailures,
         });
-      } finally {
-        activeOperation = undefined;
+        const allFailures: DynamicDisposeFailure[] = [...ownFailures];
+        for (let i = batchMounted.length - 1; i >= 0; i--) {
+          allFailures.push(...detach(batchMounted[i]!, "rollback"));
+        }
+        const failureOp =
+          mode === "mount"
+            ? `mount("${vp.id}")`
+            : `mountAll() at plugin "${vp.id}"`;
+        throw wrapRollbackError(failureOp, primaryError, allFailures);
       }
+
+      const entry: MountedDynamicPlugin = {
+        plugin: vp.ref,
+        id: vp.id,
+        hooks: scope.hooks,
+      };
+      mounted.set(vp.ref, entry);
+      mountedIds.add(vp.id);
+      batchMounted.push(entry);
+      emit?.({
+        type: "dynamic:mount:end",
+        pluginId: vp.id,
+        batch,
+        ok: true,
+        disposeHookCount: scope.hooks.length,
+      });
     }
   };
 
@@ -294,8 +264,11 @@ export function createDynamicRuntime(
       return mounted.size;
     },
 
-    inspect(): DynamicRuntimeSnapshot {
-      const dynamicPlugins = Object.freeze(
+    pluginSnapshots(): readonly DynamicPluginSnapshot[] {
+      if (mounted.size === 0) {
+        return EMPTY_DYNAMIC_SNAPSHOTS;
+      }
+      return Object.freeze(
         [...mounted.values()].map((entry) =>
           Object.freeze({
             pluginId: entry.id,
@@ -303,13 +276,6 @@ export function createDynamicRuntime(
           }),
         ),
       );
-      const frozenActive = freezeActiveOperation(activeOperation);
-      return Object.freeze({
-        dynamicPlugins,
-        ...(frozenActive !== undefined
-          ? { activeOperation: frozenActive }
-          : {}),
-      });
     },
 
     mount(plugin: DynamicPluginDefinition): void {
@@ -391,7 +357,6 @@ export function createDynamicRuntime(
       } finally {
         mounted.clear();
         mountedIds.clear();
-        activeOperation = undefined;
         busy = false;
         currentPhase = "disposed";
       }

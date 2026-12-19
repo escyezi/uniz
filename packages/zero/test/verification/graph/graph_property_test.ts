@@ -7,11 +7,7 @@ import {
   type ServiceDefinition,
   type StaticPluginDefinition,
 } from "../../../src/index.ts";
-import {
-  type BootUnit,
-  planStaticBoot,
-  type PlannedBootUnit,
-} from "../../../src/layer1/planner.ts";
+import { type BootUnit, planStaticBoot } from "../../../src/layer1/planner.ts";
 import type { DepSnapshot } from "../../../src/layer1/validate.ts";
 import {
   expectRejectCode,
@@ -253,10 +249,9 @@ function makeDag(
 function assertPermutationAndTopology(
   nodes: readonly GraphNode[],
   units: readonly BootUnit[],
-  planned: readonly PlannedBootUnit[],
+  order: readonly BootUnit[],
   label: string,
 ): void {
-  const order = planned.map((entry) => entry.unit);
   expect(order.length, label).toBe(units.length);
   expect(new Set(order).size, label).toBe(units.length);
   for (const unit of units) expect(order, label).toContain(unit);
@@ -337,8 +332,8 @@ async function verifyEndToEnd(
   const label = context(seed, sample);
   const nodes = collectedNodes(sourceNodes);
   const planned = planStaticBoot(nodes.map(toBootUnit));
-  const plannedNodes = planned.map((entry) =>
-    nodes.find((node) => unitLabel(node) === entry.unit.label)!,
+  const plannedNodes = planned.map((unit) =>
+    nodes.find((node) => unitLabel(node) === unit.label)!,
   );
   const dependents = new Map<string, Set<string>>();
   for (const node of nodes) {
@@ -606,10 +601,7 @@ describe("layer1 static graph property verification", () => {
       const first = planStaticBoot(units);
       const second = planStaticBoot(units);
       expect(first, context(seed, i)).toEqual(second);
-      expect(
-        first.map((entry) => entry.unit),
-        context(seed, i),
-      ).toEqual(units);
+      expect(first, context(seed, i)).toEqual(units);
 
       const componentA = makeDag(seed ^ 0x1111_1111, 5, "medium").map(
         (node) => ({
@@ -641,7 +633,7 @@ describe("layer1 static graph property verification", () => {
       const nodeByUnit = new Map(
         mergedUnits.map((unit, index) => [unit, merged[index]!]),
       );
-      const order = planStaticBoot(mergedUnits).map((entry) => entry.unit);
+      const order = planStaticBoot(mergedUnits);
       const componentSequence = order.map((unit) =>
         componentByNode.get(nodeByUnit.get(unit)!)!,
       );
@@ -666,7 +658,7 @@ describe("layer1 static graph property verification", () => {
       const seed = sampleSeed(3, i);
       const original = makeDag(seed, NODE_SIZES[(i + 2) % NODE_SIZES.length]!);
       const baseline = planStaticBoot(original.map(toBootUnit)).map(
-        (entry) => entry.unit.label,
+        (unit) => unit.label,
       );
       const forged = new Map(
         original
@@ -687,7 +679,7 @@ describe("layer1 static graph property verification", () => {
       }
       const planned = planStaticBoot(mutated.map(toBootUnit));
       expect(
-        planned.map((entry) => entry.unit.label),
+        planned.map((unit) => unit.label),
         context(seed, i),
       ).toEqual(baseline);
 

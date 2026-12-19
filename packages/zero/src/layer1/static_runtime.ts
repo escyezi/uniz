@@ -5,13 +5,10 @@ import {
   ZeroError,
 } from "./errors.ts";
 import {
-  type ActiveOperationSnapshot,
-  type BootUnitDescriptor,
-  type BootUnitSnapshot,
-  type BootUnitStatus,
-  freezeActiveOperation,
+  buildBootPlanDescriptors,
+  freezeStaticUnitIdentity,
   type HostEventEmitter,
-  type ServiceSnapshot,
+  type StaticUnitIdentity,
 } from "./observer.ts";
 import { type BootUnit, planStaticBoot } from "./planner.ts";
 import type { ServiceRegistry } from "./registry.ts";
@@ -33,14 +30,6 @@ import {
 export type StaticRuntimePhase =
   "idle" | "booting" | "active" | "disposing" | "disposed";
 
-/** Pure-data observability projection of `StaticRuntime`. */
-export interface StaticRuntimeSnapshot {
-  readonly staticPlugins: readonly string[];
-  readonly bootUnits: readonly BootUnitSnapshot[];
-  readonly services: readonly ServiceSnapshot[];
-  readonly activeOperation?: ActiveOperationSnapshot;
-}
-
 /**
  * Manages the static plugin lifecycle: validation, synchronous registration collection,
  * zero-side-effect topological planning, sequential sync/async unit execution, binding freeze,
@@ -53,11 +42,11 @@ export interface StaticRuntime {
   /** Reports whether `id` is currently reserved by an active static plugin. */
   hasPluginId(id: string): boolean;
 
+  /** Returns a frozen list of committed static plugin ids in registration order. */
+  pluginIds(): readonly string[];
+
   /** Returns the number of static boot units currently holding registered `onDispose` hooks. */
   disposableUnitCount(): number;
-
-  /** Returns a deeply frozen pure-data snapshot of static plugins, boot units, services, and active work. */
-  inspect(): StaticRuntimeSnapshot;
 
   /**
    * Boots static plugins in deterministic topological order and freezes `registry`.
@@ -82,12 +71,9 @@ type ValidatedStaticPlugin = ValidatedPlugin<
   StaticPluginDefinition["register"]
 >;
 
-interface TrackedBootUnit {
-  readonly unit: BootUnit;
-  readonly descriptor: BootUnitDescriptor;
-  status: BootUnitStatus;
-  bound: boolean;
-  hooks: readonly AsyncDisposeHook[];
+interface StaticDisposeEntry {
+  readonly target: StaticUnitIdentity;
+  readonly hooks: readonly AsyncDisposeHook[];
 }
 
 const EMPTY_PLUGIN_IDS: ReadonlySet<string> = new Set();
@@ -98,7 +84,6 @@ function validateStaticPlugins(
 ): {
   readonly validatedPlugins: readonly ValidatedStaticPlugin[];
   readonly pluginIds: ReadonlySet<string>;
-  readonly pluginIdList: readonly string[];
 } {
   const list = assertArray<StaticPluginDefinition>(
     staticPlugins,
@@ -108,7 +93,6 @@ function validateStaticPlugins(
   const validatedPlugins: ValidatedStaticPlugin[] = [];
   const seenPluginRefs = new Set<StaticPluginDefinition>();
   const seenPluginIds = new Set<string>();
-  const pluginIdList: string[] = [];
 
   for (const rawPlugin of list) {
     const vp = validateStaticPlugin(rawPlugin);
@@ -140,14 +124,12 @@ function validateStaticPlugins(
     }
     seenPluginRefs.add(vp.ref);
     seenPluginIds.add(vp.id);
-    pluginIdList.push(vp.id);
     validatedPlugins.push(vp);
   }
 
   return {
     validatedPlugins,
     pluginIds: seenPluginIds,
-    pluginIdList: Object.freeze(pluginIdList),
   };
 }
 
@@ -158,17 +140,11 @@ export function createStaticRuntime(
 ): StaticRuntime {
   let currentPhase: StaticRuntimePhase = "idle";
   let staticPluginIds: ReadonlySet<string> = EMPTY_PLUGIN_IDS;
-  let staticPluginList: readonly string[] = EMPTY_STRING_LIST;
-  const trackedUnits: TrackedBootUnit[] = [];
-  const disposableUnits: TrackedBootUnit[] = [];
-  let activeOperation: ActiveOperationSnapshot | undefined;
+  const disposeEntries: StaticDisposeEntry[] = [];
 
   const clearState = (): void => {
-    trackedUnits.length = 0;
-    disposableUnits.length = 0;
+    disposeEntries.length = 0;
     staticPluginIds = EMPTY_PLUGIN_IDS;
-    staticPluginList = EMPTY_STRING_LIST;
-    activeOperation = undefined;
     registry.clear();
   };
 
@@ -177,7 +153,6 @@ export function createStaticRuntime(
   ): readonly BootUnit[] => {
     const collector = createBootCollector();
     for (const vp of validatedPlugins) {
-      activeOperation = { kind: "boot_collect", pluginId: vp.id };
       const scope = collector.createScope(vp.id);
       try {
         const result: unknown = vp.fn(scope.ctx);
@@ -188,56 +163,35 @@ export function createStaticRuntime(
         scope.revoke();
       }
     }
-    activeOperation = undefined;
     return collector.finish();
   };
 
-  const disposeTrackedUnits = async (
-    units: readonly TrackedBootUnit[],
+  const runStaticDisposeEntries = async (
+    entries: readonly StaticDisposeEntry[],
     reason: "rollback" | "shutdown",
   ): Promise<StaticDisposeFailure[]> => {
     const failures: StaticDisposeFailure[] = [];
-    const prevActive = activeOperation;
-    try {
-      for (let i = units.length - 1; i >= 0; i--) {
-        const tracked = units[i]!;
-        tracked.status = "disposing";
-        activeOperation =
-          reason === "rollback"
-            ? {
-                kind: "boot_rollback",
-                pluginId: tracked.unit.pluginId,
-                unitLabel: tracked.unit.label,
-              }
-            : {
-                kind: "static_dispose",
-                pluginId: tracked.unit.pluginId,
-                unitLabel: tracked.unit.label,
-              };
-        emit?.({
-          type: "static:dispose:start",
-          unit: tracked.descriptor,
-          reason,
-          hookCount: tracked.hooks.length,
-        });
-        const unitFailures = await runAsyncDisposeHooks(
-          tracked.hooks,
-          tracked.unit,
-        );
-        tracked.status = "disposed";
-        activeOperation = prevActive;
-        emit?.({
-          type: "static:dispose:end",
-          unit: tracked.descriptor,
-          reason,
-          failures: unitFailures,
-        });
-        if (unitFailures.length > 0) {
-          failures.push(...unitFailures);
-        }
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i]!;
+      emit?.({
+        type: "static:dispose:start",
+        unit: entry.target,
+        reason,
+        hookCount: entry.hooks.length,
+      });
+      const unitFailures = await runAsyncDisposeHooks(
+        entry.hooks,
+        entry.target,
+      );
+      emit?.({
+        type: "static:dispose:end",
+        unit: entry.target,
+        reason,
+        failures: unitFailures,
+      });
+      if (unitFailures.length > 0) {
+        failures.push(...unitFailures);
       }
-    } finally {
-      activeOperation = prevActive;
     }
     return failures;
   };
@@ -251,40 +205,14 @@ export function createStaticRuntime(
       return staticPluginIds.has(id);
     },
 
-    disposableUnitCount(): number {
-      return disposableUnits.length;
+    pluginIds(): readonly string[] {
+      return staticPluginIds.size === 0
+        ? EMPTY_STRING_LIST
+        : Object.freeze([...staticPluginIds]);
     },
 
-    inspect(): StaticRuntimeSnapshot {
-      const bootUnits: BootUnitSnapshot[] = [];
-      const services: ServiceSnapshot[] = [];
-      for (const tracked of trackedUnits) {
-        bootUnits.push(
-          Object.freeze({
-            ...tracked.descriptor,
-            status: tracked.status,
-            disposeHookCount: tracked.hooks.length,
-          }),
-        );
-        if (tracked.unit.kind === "provide") {
-          services.push(
-            Object.freeze({
-              serviceId: tracked.unit.serviceId,
-              pluginId: tracked.unit.pluginId,
-              bound: tracked.bound,
-            }),
-          );
-        }
-      }
-      const frozenActive = freezeActiveOperation(activeOperation);
-      return Object.freeze({
-        staticPlugins: Object.freeze([...staticPluginList]),
-        bootUnits: Object.freeze(bootUnits),
-        services: Object.freeze(services),
-        ...(frozenActive !== undefined
-          ? { activeOperation: frozenActive }
-          : {}),
-      });
+    disposableUnitCount(): number {
+      return disposeEntries.length;
     },
 
     async boot(
@@ -313,49 +241,34 @@ export function createStaticRuntime(
       }
 
       currentPhase = "booting";
-      activeOperation = { kind: "boot_collect" };
       let executionStarted = false;
 
       try {
-        const { validatedPlugins, pluginIds, pluginIdList } =
+        const { validatedPlugins, pluginIds } =
           validateStaticPlugins(staticPlugins);
         const planned = planStaticBoot(collectStaticUnits(validatedPlugins));
 
-        staticPluginList = pluginIdList;
-        for (const { unit, descriptor } of planned) {
-          trackedUnits.push({
-            unit,
-            descriptor,
-            status: "pending",
-            bound: false,
-            hooks: [],
+        if (emit) {
+          emit({
+            type: "boot:plan",
+            staticPlugins: [...pluginIds],
+            units: buildBootPlanDescriptors(planned),
           });
         }
 
-        emit?.({
-          type: "boot:plan",
-          staticPlugins: staticPluginList,
-          units: trackedUnits.map((t) => t.descriptor),
-        });
-
-        for (const tracked of trackedUnits) {
-          const { unit, descriptor } = tracked;
+        for (const unit of planned) {
           executionStarted = true;
           const deps = registry.snapshotDeps(unit.deps);
           const optDeps = registry.snapshotDeps(unit.optDeps);
           const scope = createBootUnitScope(unit, deps, optDeps);
+          const target = emit ? freezeStaticUnitIdentity(unit) : undefined;
 
-          tracked.status = "running";
-          tracked.hooks = scope.hooks;
-          activeOperation = {
-            kind: "boot_unit",
-            pluginId: unit.pluginId,
-            unitLabel: unit.label,
-          };
-          emit?.({
-            type: "boot:unit:start",
-            unit: descriptor,
-          });
+          if (emit) {
+            emit({
+              type: "boot:unit:start",
+              unit: target!,
+            });
+          }
 
           let unitError: unknown;
           let unitFailed = false;
@@ -382,7 +295,10 @@ export function createStaticRuntime(
             } finally {
               scope.revoke();
               if (scope.hooks.length > 0) {
-                disposableUnits.push(tracked);
+                disposeEntries.push({
+                  target: target ?? freezeStaticUnitIdentity(unit),
+                  hooks: scope.hooks,
+                });
               }
             }
 
@@ -393,7 +309,6 @@ export function createStaticRuntime(
                 pluginId: unit.pluginId,
                 value: result,
               });
-              tracked.bound = true;
             }
           } catch (error) {
             unitFailed = true;
@@ -401,49 +316,47 @@ export function createStaticRuntime(
           }
 
           if (unitFailed) {
-            tracked.status = "failed";
-            activeOperation = undefined;
-            emit?.({
-              type: "boot:unit:end",
-              unit: descriptor,
-              ok: false,
-              error: unitError,
-              disposeHookCount: tracked.hooks.length,
-            });
+            if (emit) {
+              emit({
+                type: "boot:unit:end",
+                unit: target!,
+                ok: false,
+                error: unitError,
+                disposeHookCount: scope.hooks.length,
+              });
+            }
             throw unitError;
           }
 
-          tracked.status = "ready";
-          activeOperation = undefined;
-          emit?.({
-            type: "boot:unit:end",
-            unit: descriptor,
-            ok: true,
-            disposeHookCount: tracked.hooks.length,
-          });
+          if (emit) {
+            emit({
+              type: "boot:unit:end",
+              unit: target!,
+              ok: true,
+              disposeHookCount: scope.hooks.length,
+            });
+          }
         }
 
         staticPluginIds = pluginIds;
         registry.freeze();
         currentPhase = "active";
       } catch (primaryError) {
-        const unitsToDispose = disposableUnits.splice(0);
+        const entriesToDispose = disposeEntries.splice(0);
         let disposeFailures: StaticDisposeFailure[] = [];
         try {
           if (executionStarted) {
-            activeOperation = { kind: "boot_rollback" };
             emit?.({
               type: "boot:rollback:start",
               primaryError,
-              unitCount: unitsToDispose.length,
+              unitCount: entriesToDispose.length,
             });
-            if (unitsToDispose.length > 0) {
-              disposeFailures = await disposeTrackedUnits(
-                unitsToDispose,
+            if (entriesToDispose.length > 0) {
+              disposeFailures = await runStaticDisposeEntries(
+                entriesToDispose,
                 "rollback",
               );
             }
-            activeOperation = undefined;
             emit?.({
               type: "boot:rollback:end",
               failures: disposeFailures,
@@ -480,9 +393,9 @@ export function createStaticRuntime(
       }
 
       currentPhase = "disposing";
-      const unitsToDispose = disposableUnits.splice(0);
+      const entriesToDispose = disposeEntries.splice(0);
       try {
-        return await disposeTrackedUnits(unitsToDispose, "shutdown");
+        return await runStaticDisposeEntries(entriesToDispose, "shutdown");
       } finally {
         clearState();
         currentPhase = "disposed";

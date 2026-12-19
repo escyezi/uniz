@@ -585,7 +585,14 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
       });
     });
 
-    const host = createHost();
+    let plannedUnitCount = 0;
+    const host = createHost({
+      onEvent(event) {
+        if (event.type === "boot:plan") {
+          plannedUnitCount = event.units.length;
+        }
+      },
+    });
     await host.boot([corePlugin]);
 
     // Single-token check: each declarative registry created exactly 1 static service & boot unit.
@@ -596,7 +603,7 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
       "uni:hooks",
       "uni:tool-runtime",
     ]);
-    expect(snap.bootUnits).toHaveLength(5);
+    expect(plannedUnitCount).toBe(5);
 
     const runtime = host.use(toolRuntimeService);
     const tools = host.use(toolRegistry.service);

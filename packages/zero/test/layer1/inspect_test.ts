@@ -11,23 +11,8 @@ import { createDeferred } from "./test_helpers.ts";
 function assertDeeplyFrozenAndJsonSafe(snapshot: HostSnapshot): void {
   expect(Object.isFrozen(snapshot)).toBe(true);
   expect(Object.isFrozen(snapshot.staticPlugins)).toBe(true);
-  expect(Object.isFrozen(snapshot.bootUnits)).toBe(true);
   expect(Object.isFrozen(snapshot.services)).toBe(true);
   expect(Object.isFrozen(snapshot.dynamicPlugins)).toBe(true);
-  if (snapshot.activeOperation !== undefined) {
-    expect(Object.isFrozen(snapshot.activeOperation)).toBe(true);
-  }
-  for (const unit of snapshot.bootUnits) {
-    expect(Object.isFrozen(unit)).toBe(true);
-    expect(Object.isFrozen(unit.deps)).toBe(true);
-    expect(Object.isFrozen(unit.optDeps)).toBe(true);
-    for (const dep of unit.deps) {
-      expect(Object.isFrozen(dep)).toBe(true);
-    }
-    for (const opt of unit.optDeps) {
-      expect(Object.isFrozen(opt)).toBe(true);
-    }
-  }
   for (const svc of snapshot.services) {
     expect(Object.isFrozen(svc)).toBe(true);
   }
@@ -41,16 +26,12 @@ function assertDeeplyFrozenAndJsonSafe(snapshot: HostSnapshot): void {
 }
 
 describe("layer1 host.inspect()", () => {
-  test("reflects exact state, activeOperation, live hook counts, and private service isolation across all 5 phases", async () => {
+  test("projects atomic committed runtime state across all 5 phases without leaking references or values", async () => {
     const configSvc = defineService<{ readonly secret: string }>("core:config");
     const privatePoolSvc = defineService<{ readonly secretPool: true }>(
       "core:_pool",
     );
-    const forgedPoolSvc = defineService<{ readonly secretPool: true }>(
-      "core:_pool",
-    );
     const dbSvc = defineService<{ readonly query: () => string }>("core:db");
-    const absentOptSvc = defineService<string>("core:absent");
 
     const poolGate = createDeferred();
     const disposeGate = createDeferred();
@@ -63,7 +44,6 @@ describe("layer1 host.inspect()", () => {
     expect(createdSnap1).toEqual({
       phase: "created",
       staticPlugins: [],
-      bootUnits: [],
       services: [],
       dynamicPlugins: [],
     });
@@ -73,7 +53,7 @@ describe("layer1 host.inspect()", () => {
     let midPoolSnap: HostSnapshot | undefined;
     let midMountSnap: HostSnapshot | undefined;
     let midUnmountSnap: HostSnapshot | undefined;
-    let midDynamicShutdownSnap: HostSnapshot | undefined;
+    const midDynamicShutdownSnaps: HostSnapshot[] = [];
     let midStaticShutdownSnap: HostSnapshot | undefined;
 
     const bootPromise = host.boot([
@@ -93,12 +73,10 @@ describe("layer1 host.inspect()", () => {
         });
         boot.provide(dbSvc, {
           deps: { pool: privatePoolSvc },
-          optDeps: { absent: absentOptSvc },
           create: () => ({ query: () => "ok" }),
         });
         boot.run("seed-data", {
           deps: { db: dbSvc },
-          optDeps: { forgedPool: forgedPoolSvc },
           execute: () => {},
         });
       }),
@@ -109,67 +87,38 @@ describe("layer1 host.inspect()", () => {
       }),
     ]);
 
-    // 2. booting (during register collection)
-    expect(collectSnap?.phase).toBe("booting");
-    expect(collectSnap?.activeOperation).toEqual({
-      kind: "boot_collect",
-      pluginId: "core",
+    // 2. booting (during register collection) — atomic: nothing committed yet
+    expect(collectSnap).toEqual({
+      phase: "booting",
+      staticPlugins: [],
+      services: [],
+      dynamicPlugins: [],
     });
     assertDeeplyFrozenAndJsonSafe(collectSnap!);
 
-    // 3. booting (paused mid-unit inside core:_pool)
-    expect(midPoolSnap).toBeDefined();
-    expect(midPoolSnap?.phase).toBe("booting");
-    expect(midPoolSnap?.staticPlugins).toEqual(["core", "cfg"]);
-    expect(midPoolSnap?.activeOperation).toEqual({
-      kind: "boot_unit",
-      pluginId: "core",
-      unitLabel: 'service "core:_pool" (plugin "core")',
+    // 3. booting (mid-unit after core:config bound, before boot freezes) — still atomic empty lists
+    expect(midPoolSnap).toEqual({
+      phase: "booting",
+      staticPlugins: [],
+      services: [],
+      dynamicPlugins: [],
     });
-    expect(
-      midPoolSnap?.bootUnits.map((u) => [
-        u.label,
-        u.status,
-        u.disposeHookCount,
-      ]),
-    ).toEqual([
-      ['service "core:config" (plugin "cfg")', "ready", 0],
-      ['service "core:_pool" (plugin "core")', "running", 1],
-      ['service "core:db" (plugin "core")', "pending", 0],
-      ['boot.run "seed-data" (plugin "core")', "pending", 0],
-    ]);
-    expect(midPoolSnap?.services).toEqual([
-      { serviceId: "core:config", pluginId: "cfg", bound: true },
-      { serviceId: "core:_pool", pluginId: "core", bound: false },
-      { serviceId: "core:db", pluginId: "core", bound: false },
-    ]);
     assertDeeplyFrozenAndJsonSafe(midPoolSnap!);
 
     poolGate.resolve();
     await bootPromise;
 
-    // 4. running (idle) — verify topology, optDeps.resolved, and zero secret/instance leakage
+    // 4. running (idle) — committed static plugins (registration order) & frozen services (bind order)
     const runningSnap = host.inspect();
-    expect(runningSnap.phase).toBe("running");
-    expect(runningSnap.activeOperation).toBeUndefined();
-    expect(runningSnap.staticPlugins).toEqual(["core", "cfg"]);
-    expect(runningSnap.services).toEqual([
-      { serviceId: "core:config", pluginId: "cfg", bound: true },
-      { serviceId: "core:_pool", pluginId: "core", bound: true },
-      { serviceId: "core:db", pluginId: "core", bound: true },
-    ]);
-    expect(runningSnap.bootUnits[3]).toEqual({
-      kind: "run",
-      pluginId: "core",
-      runName: "seed-data",
-      label: 'boot.run "seed-data" (plugin "core")',
-      deps: [{ key: "db", serviceId: "core:db" }],
-      // Forged token with same id as private service MUST report resolved: false.
-      optDeps: [
-        { key: "forgedPool", serviceId: "core:_pool", resolved: false },
+    expect(runningSnap).toEqual({
+      phase: "running",
+      staticPlugins: ["core", "cfg"],
+      services: [
+        { serviceId: "core:config", pluginId: "cfg" },
+        { serviceId: "core:_pool", pluginId: "core" },
+        { serviceId: "core:db", pluginId: "core" },
       ],
-      status: "ready",
-      disposeHookCount: 0,
+      dynamicPlugins: [],
     });
     // Snapshot never leaks service values or ServiceDefinition references.
     expect(JSON.stringify(runningSnap)).not.toContain("top-secret-value");
@@ -185,17 +134,20 @@ describe("layer1 host.inspect()", () => {
     });
     const d2 = defineDynamicPlugin("d2", (ctx) => {
       ctx.onDispose(() => {
-        midDynamicShutdownSnap = host.inspect();
+        midDynamicShutdownSnaps.push(host.inspect());
       });
       ctx.onDispose(() => {});
     });
+    const d3 = defineDynamicPlugin("d3", (ctx) => {
+      ctx.onDispose(() => {
+        midDynamicShutdownSnaps.push(host.inspect());
+      });
+    });
 
     host.mount(d1);
-    expect(midMountSnap?.activeOperation).toEqual({
-      kind: "dynamic_mount",
-      pluginId: "d1",
-      batch: false,
-    });
+    // d1 is not yet committed while its mount() callback runs.
+    expect(midMountSnap?.dynamicPlugins).toEqual([]);
+
     host.mount(d2);
     expect(host.inspect().dynamicPlugins).toEqual([
       { pluginId: "d1", disposeHookCount: 1 },
@@ -203,34 +155,57 @@ describe("layer1 host.inspect()", () => {
     ]);
 
     host.unmount(d1);
-    expect(midUnmountSnap?.activeOperation).toEqual({
-      kind: "dynamic_unmount",
-      pluginId: "d1",
-      reason: "unmount",
-    });
+    // d1 is removed from mounted state before its dispose hooks execute.
     expect(midUnmountSnap?.dynamicPlugins).toEqual([
       { pluginId: "d2", disposeHookCount: 2 },
     ]);
 
-    // 6. shutting_down (phase 1 dynamic + phase 2 static)
+    host.mount(d3);
+    expect(host.inspect().dynamicPlugins).toEqual([
+      { pluginId: "d2", disposeHookCount: 2 },
+      { pluginId: "d3", disposeHookCount: 1 },
+    ]);
+
+    // 6. shutting_down (stage 1 dynamic shrinks one-by-one + stage 2 static)
     const shutdownPromise = host.shutdown();
-    expect(midDynamicShutdownSnap?.phase).toBe("shutting_down");
-    expect(midDynamicShutdownSnap?.activeOperation).toEqual({
-      kind: "dynamic_unmount",
-      pluginId: "d2",
-      reason: "shutdown",
-    });
-    expect(midDynamicShutdownSnap?.dynamicPlugins).toEqual([]);
+    expect(midDynamicShutdownSnaps).toEqual([
+      {
+        phase: "shutting_down",
+        staticPlugins: ["core", "cfg"],
+        services: [
+          { serviceId: "core:config", pluginId: "cfg" },
+          { serviceId: "core:_pool", pluginId: "core" },
+          { serviceId: "core:db", pluginId: "core" },
+        ],
+        dynamicPlugins: [{ pluginId: "d2", disposeHookCount: 2 }],
+      },
+      {
+        phase: "shutting_down",
+        staticPlugins: ["core", "cfg"],
+        services: [
+          { serviceId: "core:config", pluginId: "cfg" },
+          { serviceId: "core:_pool", pluginId: "core" },
+          { serviceId: "core:db", pluginId: "core" },
+        ],
+        dynamicPlugins: [],
+      },
+    ]);
+    for (const snap of midDynamicShutdownSnaps) {
+      assertDeeplyFrozenAndJsonSafe(snap);
+    }
 
     // Flush microtasks so async static dispose reaches disposeGate.
     await Promise.resolve();
-    expect(midStaticShutdownSnap?.phase).toBe("shutting_down");
-    expect(midStaticShutdownSnap?.activeOperation).toEqual({
-      kind: "static_dispose",
-      pluginId: "core",
-      unitLabel: 'service "core:_pool" (plugin "core")',
+    expect(midStaticShutdownSnap).toEqual({
+      phase: "shutting_down",
+      staticPlugins: ["core", "cfg"],
+      services: [
+        { serviceId: "core:config", pluginId: "cfg" },
+        { serviceId: "core:_pool", pluginId: "core" },
+        { serviceId: "core:db", pluginId: "core" },
+      ],
+      dynamicPlugins: [],
     });
-    expect(midStaticShutdownSnap?.bootUnits[1]?.status).toBe("disposing");
     assertDeeplyFrozenAndJsonSafe(midStaticShutdownSnap!);
 
     disposeGate.resolve();
@@ -241,14 +216,13 @@ describe("layer1 host.inspect()", () => {
     expect(stoppedSnap).toEqual({
       phase: "stopped",
       staticPlugins: [],
-      bootUnits: [],
       services: [],
       dynamicPlugins: [],
     });
     assertDeeplyFrozenAndJsonSafe(stoppedSnap);
   });
 
-  test("exposes failed unit and boot_rollback activeOperation during failed boot rollback and clears on stopped", async () => {
+  test("keeps committed lists empty during failed boot rollback and after entering stopped", async () => {
     const svcA = defineService<string>("core:a");
     const rbGate = createDeferred();
     let rollbackSnap: HostSnapshot | undefined;
@@ -275,16 +249,12 @@ describe("layer1 host.inspect()", () => {
     ]);
 
     await Promise.resolve();
-    expect(rollbackSnap?.phase).toBe("booting");
-    expect(rollbackSnap?.activeOperation).toEqual({
-      kind: "boot_rollback",
-      pluginId: "core",
-      unitLabel: 'service "core:a" (plugin "core")',
+    expect(rollbackSnap).toEqual({
+      phase: "booting",
+      staticPlugins: [],
+      services: [],
+      dynamicPlugins: [],
     });
-    expect(rollbackSnap?.bootUnits.map((u) => [u.label, u.status])).toEqual([
-      ['service "core:a" (plugin "core")', "disposing"],
-      ['boot.run "fail-step" (plugin "core")', "failed"],
-    ]);
     assertDeeplyFrozenAndJsonSafe(rollbackSnap!);
 
     rbGate.resolve();
@@ -293,7 +263,6 @@ describe("layer1 host.inspect()", () => {
     expect(host.inspect()).toEqual({
       phase: "stopped",
       staticPlugins: [],
-      bootUnits: [],
       services: [],
       dynamicPlugins: [],
     });

@@ -21,6 +21,7 @@ describe("layer1 static runtime", () => {
     const rtFrozen = createStaticRuntime(frozenRegistry);
     expect(rtFrozen.phase()).toBe("idle");
     expect(rtFrozen.hasPluginId("core")).toBe(false);
+    expect(rtFrozen.pluginIds()).toEqual([]);
 
     await expectRejectZeroErrorNoSyncThrow(
       () => rtFrozen.boot([]),
@@ -51,6 +52,7 @@ describe("layer1 static runtime", () => {
           create: async (ctx) => {
             expect(runtime.phase()).toBe("booting");
             expect(runtime.hasPluginId("core")).toBe(false);
+            expect(runtime.pluginIds()).toEqual([]);
             expect(registry.phase()).toBe("writable");
 
             await expectRejectZeroErrorNoSyncThrow(
@@ -64,6 +66,8 @@ describe("layer1 static runtime", () => {
 
             ctx.onDispose(async () => {
               expect(runtime.phase()).toBe("disposing");
+              expect(runtime.hasPluginId("core")).toBe(true);
+              expect(runtime.pluginIds()).toEqual(["core"]);
               await expectRejectZeroErrorNoSyncThrow(
                 () => runtime.boot([]),
                 "INVALID_PHASE",
@@ -88,6 +92,8 @@ describe("layer1 static runtime", () => {
 
     expect(runtime.phase()).toBe("active");
     expect(runtime.hasPluginId("core")).toBe(true);
+    expect(runtime.pluginIds()).toEqual(["core"]);
+    expect(Object.isFrozen(runtime.pluginIds())).toBe(true);
     expect(registry.phase()).toBe("frozen");
     expect(registry.getRequired<string>(svc, "test")).toBe("ready");
 
@@ -107,6 +113,7 @@ describe("layer1 static runtime", () => {
 
     expect(runtime.phase()).toBe("disposed");
     expect(runtime.hasPluginId("core")).toBe(false);
+    expect(runtime.pluginIds()).toEqual([]);
     expect(registry.phase()).toBe("cleared");
 
     // boot() in disposed rejects; dispose() in disposed resolves [] idempotently.

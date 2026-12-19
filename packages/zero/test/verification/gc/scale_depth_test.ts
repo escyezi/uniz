@@ -249,8 +249,8 @@ describe("layer1 scale and dependency-depth verification", () => {
       for (let index = 0; index < size; index++) {
         const expected = expectedOrder[index]!;
         const actual = planned[index]!;
-        expect(actual.unit, `depth ${size}, index ${index}`).toBe(expected);
-        expect(actual.descriptor).toMatchObject({
+        expect(actual, `depth ${size}, index ${index}`).toBe(expected);
+        expect(actual).toMatchObject({
           kind: "provide",
           pluginId: "depth",
           serviceId: `depth:service:${index}`,

@@ -68,19 +68,10 @@ describe("layer1 static planner", () => {
     const u4 = runUnit("p2", "init"); // same run name in a different plugin is allowed
 
     const planned = planStaticBoot([u1, u2, u3, u4]);
-    expect(planned.map((p) => p.unit)).toEqual([u1, u2, u3, u4]);
-    expect(planned[1]!.descriptor).toEqual({
-      kind: "run",
-      pluginId: "p1",
-      runName: "init",
-      label: 'boot.run "init" (plugin "p1")',
-      deps: [],
-      optDeps: [],
-    });
-    expect(Object.isFrozen(planned[1]!.descriptor)).toBe(true);
+    expect(planned).toEqual([u1, u2, u3, u4]);
   });
 
-  test("topologically orders provide and run units and records optDeps resolution metadata", () => {
+  test("topologically orders provide and run units across deps and registered optDeps", () => {
     const config = defineService<unknown>("core:config");
     const pool = defineService<unknown>("core:_pool");
     const db = defineService<unknown>("core:db");
@@ -99,14 +90,13 @@ describe("layer1 static planner", () => {
     const metricsUnit = provideUnit("obs", metrics);
     const configUnit = provideUnit("cfg", config);
 
-    const planned = planStaticBoot([
+    const order = planStaticBoot([
       initRun,
       dbUnit,
       poolUnit,
       metricsUnit,
       configUnit,
     ]);
-    const order = planned.map((p) => p.unit);
 
     const idx = (u: BootUnit) => order.indexOf(u);
     expect(idx(configUnit)).toBeLessThan(idx(poolUnit));
@@ -114,15 +104,6 @@ describe("layer1 static planner", () => {
     expect(idx(poolUnit)).toBeLessThan(idx(dbUnit));
     expect(idx(dbUnit)).toBeLessThan(idx(initRun));
     expect(idx(metricsUnit)).toBeLessThan(idx(initRun));
-
-    const initPlanned = planned.find((p) => p.unit === initRun)!;
-    expect(initPlanned.descriptor.deps).toEqual([
-      { key: "db", serviceId: "core:db" },
-    ]);
-    expect(initPlanned.descriptor.optDeps).toEqual([
-      { key: "metrics", serviceId: "core:metrics", resolved: true },
-      { key: "absent", serviceId: "core:absent", resolved: false },
-    ]);
   });
 
   test("deduplicates repeated upstream edges across deps and optDeps", () => {
@@ -136,10 +117,10 @@ describe("layer1 static planner", () => {
     const dbUnit = provideUnit("core", db);
 
     const planned = planStaticBoot([consumerUnit, dbUnit]);
-    expect(planned.map((p) => p.unit)).toEqual([dbUnit, consumerUnit]);
+    expect(planned).toEqual([dbUnit, consumerUnit]);
   });
 
-  test("ignores unregistered optDeps including same-id different-ref tokens and marks resolved=false", () => {
+  test("ignores unregistered optDeps including same-id different-ref tokens to preserve private isolation", () => {
     const privatePool = defineService<unknown>("core:_pool");
     const forgedPool = defineService<unknown>("core:_pool");
     const consumer = defineService<unknown>("app:consumer");
@@ -152,10 +133,7 @@ describe("layer1 static planner", () => {
     const poolUnit = provideUnit("core", privatePool);
 
     const planned = planStaticBoot([consumerUnit, poolUnit]);
-    expect(planned.map((p) => p.unit)).toEqual([consumerUnit, poolUnit]);
-    expect(planned[0]!.descriptor.optDeps).toEqual([
-      { key: "pool", serviceId: "core:_pool", resolved: false },
-    ]);
+    expect(planned).toEqual([consumerUnit, poolUnit]);
   });
 
   test("rejects missing required deps with structured details and hints when a different reference shares the same id", () => {

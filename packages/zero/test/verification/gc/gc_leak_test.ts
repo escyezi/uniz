@@ -181,7 +181,100 @@ function runLaterDynamicCycle(
   expect(host.unmount(plugin)).toBe(true);
 }
 
+function makeIndependentDisposeHook(onDisposed: () => void): () => void {
+  return () => {
+    onDisposed();
+  };
+}
+
+async function exerciseRunningBootReclamation(
+  host: Host,
+  onDisposed: () => void,
+): Promise<{
+  readonly refs: readonly TrackedRef[];
+  readonly service: ReturnType<typeof defineService<{ readonly ok: true }>>;
+}> {
+  const refs: TrackedRef[] = [];
+  const service = defineService<{ readonly ok: true }>("gc:running-service");
+  const absentOpt = defineService<unknown>("gc:running-absent-opt");
+  const initPayload = new Uint8Array(MIB);
+  const runPayload = new Uint8Array(MIB);
+  const disposeHook = makeIndependentDisposeHook(onDisposed);
+
+  const create = (ctx: { onDispose: (hook: () => void) => void }) => {
+    void initPayload.byteLength;
+    ctx.onDispose(disposeHook);
+    return { ok: true as const };
+  };
+  const execute = (): void => {
+    void runPayload.byteLength;
+  };
+  const plugin = defineStaticPlugin("gc:running-static", (boot) => {
+    boot.provide(service, {
+      optDeps: { absent: absentOpt },
+      create,
+    });
+    boot.run("gc:init-task", {
+      deps: { service },
+      optDeps: { absent: absentOpt },
+      execute,
+    });
+  });
+
+  refs.push(
+    track("running static plugin", plugin),
+    track("running absent optDep token", absentOpt),
+    track("running create closure", create),
+    track("running create init payload", initPayload),
+    track("running execute closure", execute),
+    track("running execute payload", runPayload),
+  );
+
+  await host.boot([plugin]);
+  return { refs, service };
+}
+
 describe("layer1 GC strong-reference release", () => {
+  test("releases BootUnit closures, init payloads, and unprovided optDep tokens while running", async () => {
+    for (const observed of [false, true]) {
+      let disposedCount = 0;
+      let eventCount = 0;
+      const host = observed
+        ? createHost({
+            onEvent: () => {
+              eventCount += 1;
+            },
+          })
+        : createHost();
+      const retainedControl = { retained: true };
+      const { refs, service } = await exerciseRunningBootReclamation(
+        host,
+        () => {
+          disposedCount += 1;
+        },
+      );
+
+      expect(host.phase()).toBe("running");
+      await expectCollected(refs, retainedControl);
+      expect(host.use(service)).toEqual({ ok: true });
+      expect(host.inspect()).toEqual({
+        phase: "running",
+        staticPlugins: ["gc:running-static"],
+        services: [
+          { serviceId: "gc:running-service", pluginId: "gc:running-static" },
+        ],
+        dynamicPlugins: [],
+      });
+      expect(disposedCount).toBe(0);
+
+      await host.shutdown();
+      expect(disposedCount).toBe(1);
+      if (observed) {
+        expect(eventCount).toBeGreaterThan(0);
+      }
+    }
+  });
+
   test("releases static services, hooks, and dynamic plugins after shutdown", async () => {
     const host = createHost();
     const retainedControl = { retained: true };

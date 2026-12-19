@@ -6,6 +6,7 @@ import {
   defineStaticPlugin,
   type HostEvent,
   type HostOptions,
+  type StaticUnitIdentity,
 } from "../../src/index.ts";
 import {
   createDeferred,
@@ -72,6 +73,7 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
 
   test("emits deterministic frozen events across boot, mount/mountAll/unmount, and shutdown without duplicates", async () => {
     const configSvc = defineService<string>("core:config");
+    const forgedConfigSvc = defineService<string>("core:config");
     const dbSvc = defineService<string>("core:db");
     const optSvc = defineService<string>("core:opt");
     const events: HostEvent[] = [];
@@ -95,6 +97,7 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
         });
         boot.run("seed", {
           deps: { db: dbSvc },
+          optDeps: { resolvedCfg: configSvc, forgedCfg: forgedConfigSvc },
           execute: () => {},
         });
       }),
@@ -162,10 +165,69 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
         'service "core:db" (plugin "core")',
         'boot.run "seed" (plugin "core")',
       ]);
+      expect(planEvent.units[1]!.deps).toEqual([
+        { key: "config", serviceId: "core:config" },
+      ]);
       expect(planEvent.units[1]!.optDeps).toEqual([
         { key: "opt", serviceId: "core:opt", resolved: false },
       ]);
+      // Forged same-id different-ref optional token MUST report resolved: false while real ref reports resolved: true.
+      expect(planEvent.units[2]!.optDeps).toEqual([
+        { key: "resolvedCfg", serviceId: "core:config", resolved: true },
+        { key: "forgedCfg", serviceId: "core:config", resolved: false },
+      ]);
+      for (const unit of planEvent.units) {
+        expect(Object.isFrozen(unit)).toBe(true);
+        expect(Object.isFrozen(unit.deps)).toBe(true);
+        expect(Object.isFrozen(unit.optDeps)).toBe(true);
+        for (const dep of unit.deps) expect(Object.isFrozen(dep)).toBe(true);
+        for (const opt of unit.optDeps) expect(Object.isFrozen(opt)).toBe(true);
+      }
     }
+
+    // boot:unit:* and static:dispose:* carry lightweight frozen StaticUnitIdentity without deps/optDeps.
+    const dbUnitIdentity: StaticUnitIdentity = {
+      kind: "provide",
+      pluginId: "core",
+      serviceId: "core:db",
+      label: 'service "core:db" (plugin "core")',
+    };
+    const seedUnitIdentity: StaticUnitIdentity = {
+      kind: "run",
+      pluginId: "core",
+      runName: "seed",
+      label: 'boot.run "seed" (plugin "core")',
+    };
+    const unitStarts = events.filter((e) => e.type === "boot:unit:start");
+    const unitEnds = events.filter((e) => e.type === "boot:unit:end");
+    expect(unitStarts[1]!.unit).toEqual(dbUnitIdentity);
+    expect(Object.isFrozen(unitStarts[1]!.unit)).toBe(true);
+    expect("deps" in unitStarts[1]!.unit).toBe(false);
+    expect(unitEnds[1]!.unit).toEqual(dbUnitIdentity);
+    expect(unitStarts[2]!.unit).toEqual(seedUnitIdentity);
+    expect(Object.isFrozen(unitStarts[2]!.unit)).toBe(true);
+    expect(unitEnds[2]!.unit).toEqual(seedUnitIdentity);
+
+    const staticDisposeStart = events.find(
+      (e) => e.type === "static:dispose:start",
+    );
+    const staticDisposeEnd = events.find(
+      (e) => e.type === "static:dispose:end",
+    );
+    expect(staticDisposeStart).toEqual({
+      type: "static:dispose:start",
+      unit: dbUnitIdentity,
+      reason: "shutdown",
+      hookCount: 1,
+    });
+    expect(Object.isFrozen(staticDisposeStart!.unit)).toBe(true);
+    expect("deps" in staticDisposeStart!.unit).toBe(false);
+    expect(staticDisposeEnd).toEqual({
+      type: "static:dispose:end",
+      unit: dbUnitIdentity,
+      reason: "shutdown",
+      failures: [],
+    });
 
     const shutdownStart = events.find((e) => e.type === "shutdown:start");
     expect(shutdownStart).toEqual({
@@ -257,6 +319,63 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
       "phase:change",
       "boot:end",
     ]);
+    const failedUnitEnd = rbEvents.find(
+      (e) => e.type === "boot:unit:end" && !e.ok,
+    );
+    expect(failedUnitEnd).toEqual({
+      type: "boot:unit:end",
+      unit: {
+        kind: "run",
+        pluginId: "p",
+        runName: "boom",
+        label: 'boot.run "boom" (plugin "p")',
+      },
+      ok: false,
+      error: primary,
+      disposeHookCount: 0,
+    });
+    if (failedUnitEnd?.type === "boot:unit:end") {
+      expect(Object.isFrozen(failedUnitEnd.unit)).toBe(true);
+      expect("deps" in failedUnitEnd.unit).toBe(false);
+    }
+
+    const rbDisposeStart = rbEvents.find(
+      (e) => e.type === "static:dispose:start",
+    );
+    const rbDisposeEnd = rbEvents.find((e) => e.type === "static:dispose:end");
+    const svcAIdentity: StaticUnitIdentity = {
+      kind: "provide",
+      pluginId: "p",
+      serviceId: "core:a",
+      label: 'service "core:a" (plugin "p")',
+    };
+    expect(rbDisposeStart).toEqual({
+      type: "static:dispose:start",
+      unit: svcAIdentity,
+      reason: "rollback",
+      hookCount: 1,
+    });
+    if (rbDisposeStart?.type === "static:dispose:start") {
+      expect(Object.isFrozen(rbDisposeStart.unit)).toBe(true);
+      expect("deps" in rbDisposeStart.unit).toBe(false);
+    }
+    expect(rbDisposeEnd).toEqual({
+      type: "static:dispose:end",
+      unit: svcAIdentity,
+      reason: "rollback",
+      failures: [
+        {
+          stage: "static",
+          pluginId: "p",
+          unitKind: "provide",
+          serviceId: "core:a",
+          unitLabel: 'service "core:a" (plugin "p")',
+          hookIndex: 0,
+          error: disposeErr,
+        },
+      ],
+    });
+
     const bootEnd = rbEvents.at(-1)!;
     expect(bootEnd).toEqual({ type: "boot:end", ok: false, error: rbWrapped });
 
@@ -451,94 +570,6 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     expect(checkedEvents).toContain("dynamic:unmount:start");
     expect(checkedEvents).toContain("static:dispose:start");
     expect(checkedEvents).toContain("shutdown:end");
-  });
-
-  test("keeps activeOperation as boot_rollback during multi-unit static:dispose:end until boot:rollback:end", async () => {
-    const svcA = defineService<string>("core:a");
-    const svcB = defineService<string>("core:b");
-    const observedOps: Array<{
-      readonly event: HostEvent["type"];
-      readonly activeOperation: ReturnType<
-        ReturnType<typeof createHost>["inspect"]
-      >["activeOperation"];
-    }> = [];
-
-    const host = createHost({
-      onEvent: (event) => {
-        if (
-          event.type === "boot:rollback:start" ||
-          event.type === "static:dispose:start" ||
-          event.type === "static:dispose:end" ||
-          event.type === "boot:rollback:end"
-        ) {
-          observedOps.push({
-            event: event.type,
-            activeOperation: host.inspect().activeOperation,
-          });
-        }
-      },
-    });
-
-    await expect(
-      host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.provide(svcA, {
-            create: (ctx) => {
-              ctx.onDispose(() => {});
-              return "a";
-            },
-          });
-          boot.provide(svcB, {
-            deps: { a: svcA },
-            create: (ctx) => {
-              ctx.onDispose(() => {});
-              return "b";
-            },
-          });
-          boot.run("fail", {
-            deps: { b: svcB },
-            execute: () => {
-              throw new Error("boom");
-            },
-          });
-        }),
-      ]),
-    ).rejects.toThrow("boom");
-
-    expect(observedOps).toEqual([
-      {
-        event: "boot:rollback:start",
-        activeOperation: { kind: "boot_rollback" },
-      },
-      {
-        event: "static:dispose:start",
-        activeOperation: {
-          kind: "boot_rollback",
-          pluginId: "core",
-          unitLabel: 'service "core:b" (plugin "core")',
-        },
-      },
-      {
-        event: "static:dispose:end",
-        activeOperation: { kind: "boot_rollback" },
-      },
-      {
-        event: "static:dispose:start",
-        activeOperation: {
-          kind: "boot_rollback",
-          pluginId: "core",
-          unitLabel: 'service "core:a" (plugin "core")',
-        },
-      },
-      {
-        event: "static:dispose:end",
-        activeOperation: { kind: "boot_rollback" },
-      },
-      {
-        event: "boot:rollback:end",
-        activeOperation: undefined,
-      },
-    ]);
   });
 
   test("snapshots staticPlugins before boot:start and pairs boot:start/boot:end on hostile array proxy", async () => {

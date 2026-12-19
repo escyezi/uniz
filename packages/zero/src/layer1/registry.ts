@@ -1,5 +1,6 @@
 import type { AnyServiceDefinition } from "../layer0/index.ts";
 import { ZeroError } from "./errors.ts";
+import type { ServiceSnapshot } from "./observer.ts";
 import { type DepSnapshot, validateService } from "./validate.ts";
 
 /** Lifecycle phase of the static service binding table. */
@@ -53,6 +54,12 @@ export interface ServiceRegistry extends ReadonlyServiceRegistry {
   snapshotDeps(snapshot: DepSnapshot): Readonly<Record<string, unknown>>;
 
   /**
+   * Returns a deeply frozen pure-data snapshot of static service bindings in bind order
+   * while `"frozen"`, or an empty frozen array while `"writable"` or `"cleared"`.
+   */
+  listServices(): readonly ServiceSnapshot[];
+
+  /**
    * Freezes the binding table, disallowing further writes and enabling `getRequired` / `getOptional`.
    *
    * @throws {ZeroError} With `INVALID_PHASE` when called outside `"writable"`.
@@ -64,6 +71,7 @@ export interface ServiceRegistry extends ReadonlyServiceRegistry {
 }
 
 const EMPTY_FROZEN_BAG: Readonly<Record<string, never>> = Object.freeze({});
+const EMPTY_SERVICE_SNAPSHOTS: readonly ServiceSnapshot[] = Object.freeze([]);
 
 /** Creates an isolated static `ServiceRegistry` instance. */
 export function createServiceRegistry(): ServiceRegistry {
@@ -168,6 +176,22 @@ export function createServiceRegistry(): ServiceRegistry {
           snapshot.map(([key, dep]) => [key, byRef.get(dep.ref)?.value]),
         ),
       );
+    },
+
+    listServices(): readonly ServiceSnapshot[] {
+      if (currentPhase !== "frozen" || byRef.size === 0) {
+        return EMPTY_SERVICE_SNAPSHOTS;
+      }
+      const list: ServiceSnapshot[] = [];
+      for (const binding of byRef.values()) {
+        list.push(
+          Object.freeze({
+            serviceId: binding.serviceId,
+            pluginId: binding.pluginId,
+          }),
+        );
+      }
+      return Object.freeze(list);
     },
 
     freeze(): void {

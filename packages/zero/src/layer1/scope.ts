@@ -10,6 +10,7 @@ import {
   ZeroError,
   type ZeroErrorDetails,
 } from "./errors.ts";
+import type { StaticUnitIdentity } from "./observer.ts";
 import type { BootUnit, ProvideUnit, RunUnit } from "./planner.ts";
 import type { ReadonlyServiceRegistry } from "./registry.ts";
 import {
@@ -28,11 +29,6 @@ export type SyncDisposeHook = () => void;
 
 /** Lifecycle phase of a `BootCollector`. */
 export type BootCollectorPhase = "collecting" | "sealed";
-
-/** Attribution target describing a static boot unit when executing its `onDispose` hooks. */
-export type StaticDisposeUnitTarget =
-  | Pick<ProvideUnit, "kind" | "pluginId" | "serviceId" | "label">
-  | Pick<RunUnit, "kind" | "pluginId" | "runName" | "label">;
 
 /**
  * Self-contained collector for synchronous static plugin `register(boot)` declarations.
@@ -350,7 +346,7 @@ export function runSyncDisposeHooks(
 /** Runs static cleanup hooks sequentially in LIFO order, returning attributed failures without aborting teardown. */
 export async function runAsyncDisposeHooks(
   hooks: readonly AsyncDisposeHook[],
-  unit: StaticDisposeUnitTarget,
+  unit: StaticUnitIdentity,
 ): Promise<StaticDisposeFailure[]> {
   const failures: StaticDisposeFailure[] = [];
   for (let i = hooks.length - 1; i >= 0; i--) {

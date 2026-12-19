@@ -75,7 +75,7 @@ stateDiagram-v2
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `phase()` | 允许 | 允许 | 允许 | 允许 | 允许 | 允许 | 允许 |
 | `mountedPlugins()` | 允许（空） | 允许（空） | 允许 | 允许 | 允许 | 允许 | 允许（空） |
-| `inspect()` | 允许 | 允许 | 允许 | 允许 | 允许 | 允许 | 允许（空） |
+| `inspect()` | 允许（空） | 允许（空） | 允许 | 允许 | 允许 | 允许 | 允许（空） |
 | `boot()` | 执行装配 | 拒 `INVALID_PHASE` | 拒 `INVALID_PHASE` | 拒 `INVALID_PHASE` | 拒 `REENTRANT_OPERATION` | 拒 `INVALID_PHASE` | 拒 `INVALID_PHASE` |
 | `mount()` / `mountAll()` / `unmount()` | 抛 `INVALID_PHASE` | 抛 `INVALID_PHASE` | 执行热插拔 | 抛 `REENTRANT_OPERATION` | 抛 `REENTRANT_OPERATION` | 抛 `INVALID_PHASE` | 抛 `INVALID_PHASE` |
 | `use()` / `tryUse()` | 抛 `INVALID_PHASE` | 抛 `INVALID_PHASE` | 读取冻结表 | 读取冻结表 | 抛 `REENTRANT_OPERATION` | 抛 `INVALID_PHASE` | 抛 `INVALID_PHASE` |
@@ -123,13 +123,13 @@ stateDiagram-v2
    - 依赖图以每次 `boot.provide(service, spec)` / `boot.run(name, spec)` 调用（Boot Unit）为独立节点，使同一插件内的私有 Service、公开 Service 与启动任务可独立排序与逆序释放。
 2. **有效依赖边与私有隔离**：
    - `deps` 按对象引用查找提供者，缺失报 `MISSING_DEPENDENCY`；若存在同 `id` 不同引用的已注册服务，错误消息与 `details.sameIdProviderPluginId` 明确提示原提供插件。
-   - `optDeps` 严格按对象引用匹配：已注册则加入有效依赖边参与排序与环检测（快照中 `resolved: true`）；未注册（含同名不同引用伪造令牌）则不建边且执行期为 `undefined`（快照中 `resolved: false`），保护私有 Service 隔离。
+   - `optDeps` 严格按对象引用匹配：已注册则加入有效依赖边参与排序与环检测（`boot:plan` 事件中 `resolved: true`）；未注册（含同名不同引用伪造令牌）则不建边且执行期为 `undefined`（`boot:plan` 事件中 `resolved: false`），保护私有 Service 隔离。
 3. **环检测与确定性拓扑序**：
    - 执行任何工厂前完成零副作用依赖图校验；检测到环报 `DEPENDENCY_CYCLE`，`details.cycle` 提供完整闭环路径数组。
    - 无依赖关系的节点严格保持「插件传入顺序 → 插件内注册顺序」。
-4. **串行执行、回滚与冻结**：
+4. **串行执行、回滚、冻结与即时释放**：
    - 按拓扑序严格串行执行所有单元；任一单元失败即停止后续执行，按严格逆拓扑 + 单元内 LIFO 顺序 best-effort 异步执行全部已注册 `onDispose`，清空内部状态并进入 `stopped`。
-   - 全部单元成功后冻结服务绑定表并进入 `running`。
+   - 全部单元成功后冻结服务绑定表并进入 `running`；启动期 `BootUnit`（含 `create`/`execute` 闭包与依赖令牌引用）立即出作用域释放，运行期仅保留注册了 `onDispose` 的轻量归属标识（`StaticUnitIdentity`）与清理钩子栈。
 
 ---
 
@@ -144,11 +144,13 @@ stateDiagram-v2
   - `running` 同步切至 `shutting_down`（先建立 `inFlightShutdown`），依次执行第一段动态同步逆序卸载与第二段静态逆拓扑异步释放，切至 `stopped` 后发射 `shutdown:end`，若有失败按第 7 节聚合抛出。
 
 ### 6.2 拉模式 `host.inspect()`
-- 在任意阶段安全调用，永不抛错，返回深度冻结且可直接 `JSON.stringify` 的 `HostSnapshot`（`phase`、`staticPlugins`、`bootUnits`、`services`、`dynamicPlugins`、`activeOperation?`）。
-- 仅暴露字符串 ID 与布尔/数值状态，**绝不暴露 `ServiceDefinition` 对象引用或服务实例**；进入 `stopped` 后归空以保障 GC。
+- 在任意阶段安全调用，永不抛错，返回深度冻结且可直接 `JSON.stringify` 的 `HostSnapshot`（`phase`、`staticPlugins`、`services`、`dynamicPlugins`）。
+- **已提交稳态原子投影**：`boot()` 对 `inspect()` 严格原子，在 `created` / `booting` 阶段 `staticPlugins` 与 `services` 均为 `[]`；仅在静态装配成功并冻结服务表后可见，进入 `stopped` 后归空以保障 GC。
+- 仅暴露字符串 ID 与动态插件清理钩子数量，**绝不暴露 `ServiceDefinition` 对象引用或服务实例**，且内核不为此维护额外的过程状态机。
 
 ### 6.3 推模式 `createHost({ onEvent, onEventError })`
-- 单通道同步事件流，覆盖：`phase:change`、`boot:start/plan/unit:start/unit:end/rollback:start/rollback:end/end`、`dynamic:mount:start/end`、`dynamic:unmount:start/end`、`static:dispose:start/end`（仅对 `hookCount > 0` 的静态单元触发）、`shutdown:start/end`。
+- 单通道无状态同步事件流，覆盖：`phase:change`、`boot:start/plan/unit:start/unit:end/rollback:start/rollback:end/end`、`dynamic:mount:start/end`、`dynamic:unmount:start/end`、`static:dispose:start/end`（仅对 `hookCount > 0` 的静态单元触发）、`shutdown:start/end`。
+- `boot:plan` 携带完整依赖图描述 `BootUnitDescriptor`（含 `deps`/`optDeps` 与 `resolved`，仅在配置 `onEvent` 时按需构造，发完即弃）；`boot:unit:*` 与 `static:dispose:*` 统一携带轻量 `StaticUnitIdentity`（不含 `deps`/`optDeps`）。
 - 返回值被忽略（绝不 `await`），`onEvent` 抛错转交 `onEventError`（若后者也抛错则静默隔离），事件对象深度冻结且不内置时间戳。
 
 ---

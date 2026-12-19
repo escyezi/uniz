@@ -1,56 +1,50 @@
+import type { AnyServiceDefinition } from "../layer0/index.ts";
 import {
   type DisposeFailure,
   freezeDisposeFailures,
   ZeroError,
 } from "./errors.ts";
 import type { HostPhase } from "./phase.ts";
+import type { BootUnit } from "./planner.ts";
 
-/** Execution status of a static boot unit observed via `host.inspect()`. */
-export type BootUnitStatus =
-  "pending" | "running" | "ready" | "failed" | "disposing" | "disposed";
-
-/** Required dependency edge metadata exposed in boot plans and snapshots (never includes service refs). */
+/** Required dependency edge metadata exposed in boot plans (never includes service refs). */
 export interface BootDepSnapshot {
   readonly key: string;
   readonly serviceId: string;
 }
 
-/** Optional dependency edge metadata exposed in boot plans and snapshots (never includes service refs). */
+/** Optional dependency edge metadata exposed in boot plans (never includes service refs). */
 export interface BootOptDepSnapshot {
   readonly key: string;
   readonly serviceId: string;
   readonly resolved: boolean;
 }
 
-interface BootUnitDescriptorBase {
-  readonly pluginId: string;
-  readonly label: string;
+/** Lightweight pure-data identity of a static unit (`provide` or `run`), free of dependency graph metadata and live refs. */
+export type StaticUnitIdentity =
+  | {
+      readonly kind: "provide";
+      readonly pluginId: string;
+      readonly serviceId: string;
+      readonly label: string;
+    }
+  | {
+      readonly kind: "run";
+      readonly pluginId: string;
+      readonly runName: string;
+      readonly label: string;
+    };
+
+/** Ephemeral boot-plan descriptor of a static unit including dependency edge metadata (emitted only via `boot:plan`). */
+export type BootUnitDescriptor = StaticUnitIdentity & {
   readonly deps: readonly BootDepSnapshot[];
   readonly optDeps: readonly BootOptDepSnapshot[];
-}
-
-/** Pure-data descriptor of a static boot unit (`provide` or `run`). */
-export type BootUnitDescriptor =
-  | (BootUnitDescriptorBase & {
-      readonly kind: "provide";
-      readonly serviceId: string;
-    })
-  | (BootUnitDescriptorBase & {
-      readonly kind: "run";
-      readonly runName: string;
-    });
-
-/** Pure-data live status snapshot of a static boot unit. */
-export type BootUnitSnapshot = BootUnitDescriptor & {
-  readonly status: BootUnitStatus;
-  readonly disposeHookCount: number;
 };
 
-/** Pure-data registration snapshot of a static service (never exposes token refs or instances). */
+/** Pure-data registration snapshot of a frozen static service (never exposes token refs or instances). */
 export interface ServiceSnapshot {
   readonly serviceId: string;
   readonly pluginId: string;
-  readonly bound: boolean;
 }
 
 /** Pure-data snapshot of a currently mounted dynamic plugin. */
@@ -59,43 +53,12 @@ export interface DynamicPluginSnapshot {
   readonly disposeHookCount: number;
 }
 
-/** In-progress host operation visible via `host.inspect()` during boot, mount/unmount, or shutdown. */
-export type ActiveOperationSnapshot =
-  | { readonly kind: "boot_collect"; readonly pluginId?: string }
-  | {
-      readonly kind: "boot_unit";
-      readonly pluginId: string;
-      readonly unitLabel: string;
-    }
-  | {
-      readonly kind: "boot_rollback";
-      readonly pluginId?: string;
-      readonly unitLabel?: string;
-    }
-  | {
-      readonly kind: "dynamic_mount";
-      readonly pluginId: string;
-      readonly batch: boolean;
-    }
-  | {
-      readonly kind: "dynamic_unmount";
-      readonly pluginId: string;
-      readonly reason: "unmount" | "rollback" | "shutdown";
-    }
-  | {
-      readonly kind: "static_dispose";
-      readonly pluginId: string;
-      readonly unitLabel: string;
-    };
-
-/** Deeply frozen, JSON-serializable snapshot of a `Host` returned by `host.inspect()`. */
+/** Deeply frozen, JSON-serializable snapshot of committed `Host` state returned by `host.inspect()`. */
 export interface HostSnapshot {
   readonly phase: HostPhase;
   readonly staticPlugins: readonly string[];
-  readonly bootUnits: readonly BootUnitSnapshot[];
   readonly services: readonly ServiceSnapshot[];
   readonly dynamicPlugins: readonly DynamicPluginSnapshot[];
-  readonly activeOperation?: ActiveOperationSnapshot;
 }
 
 /** Synchronous, deterministic lifecycle events emitted to `HostOptions.onEvent`. */
@@ -116,17 +79,17 @@ export type HostEvent =
     }
   | {
       readonly type: "boot:unit:start";
-      readonly unit: BootUnitDescriptor;
+      readonly unit: StaticUnitIdentity;
     }
   | {
       readonly type: "boot:unit:end";
-      readonly unit: BootUnitDescriptor;
+      readonly unit: StaticUnitIdentity;
       readonly ok: true;
       readonly disposeHookCount: number;
     }
   | {
       readonly type: "boot:unit:end";
-      readonly unit: BootUnitDescriptor;
+      readonly unit: StaticUnitIdentity;
       readonly ok: false;
       readonly error: unknown;
       readonly disposeHookCount: number;
@@ -183,13 +146,13 @@ export type HostEvent =
     }
   | {
       readonly type: "static:dispose:start";
-      readonly unit: BootUnitDescriptor;
+      readonly unit: StaticUnitIdentity;
       readonly reason: "rollback" | "shutdown";
       readonly hookCount: number;
     }
   | {
       readonly type: "static:dispose:end";
-      readonly unit: BootUnitDescriptor;
+      readonly unit: StaticUnitIdentity;
       readonly reason: "rollback" | "shutdown";
       readonly failures: readonly DisposeFailure[];
     }
@@ -332,48 +295,72 @@ export function createHostEventEmitter(
   };
 }
 
-/** Creates a deeply frozen `BootUnitDescriptor` with no live service references. */
-export function freezeBootUnitDescriptor(
-  descriptor: BootUnitDescriptor,
-): BootUnitDescriptor {
-  const deps = Object.freeze(
-    descriptor.deps.map((dep) =>
-      Object.freeze({ key: dep.key, serviceId: dep.serviceId }),
-    ),
-  );
-  const optDeps = Object.freeze(
-    descriptor.optDeps.map((dep) =>
-      Object.freeze({
-        key: dep.key,
-        serviceId: dep.serviceId,
-        resolved: dep.resolved,
-      }),
-    ),
-  );
+/** Creates a deeply frozen `StaticUnitIdentity` with no dependency edges or live service references. */
+export function freezeStaticUnitIdentity(
+  unit: StaticUnitIdentity,
+): StaticUnitIdentity {
   return Object.freeze(
-    descriptor.kind === "provide"
+    unit.kind === "provide"
       ? {
           kind: "provide" as const,
-          pluginId: descriptor.pluginId,
-          serviceId: descriptor.serviceId,
-          label: descriptor.label,
-          deps,
-          optDeps,
+          pluginId: unit.pluginId,
+          serviceId: unit.serviceId,
+          label: unit.label,
         }
       : {
           kind: "run" as const,
-          pluginId: descriptor.pluginId,
-          runName: descriptor.runName,
-          label: descriptor.label,
-          deps,
-          optDeps,
+          pluginId: unit.pluginId,
+          runName: unit.runName,
+          label: unit.label,
         },
   );
 }
 
-/** Creates a frozen copy of an `ActiveOperationSnapshot`. */
-export function freezeActiveOperation(
-  active: ActiveOperationSnapshot | undefined,
-): ActiveOperationSnapshot | undefined {
-  return active ? Object.freeze({ ...active }) : undefined;
+/** Builds deeply frozen `BootUnitDescriptor` entries for a `boot:plan` event without retaining live service references. */
+export function buildBootPlanDescriptors(
+  orderedUnits: readonly BootUnit[],
+): readonly BootUnitDescriptor[] {
+  const providedRefs = new Set<AnyServiceDefinition>();
+  for (const unit of orderedUnits) {
+    if (unit.kind === "provide") {
+      providedRefs.add(unit.service);
+    }
+  }
+  return Object.freeze(
+    orderedUnits.map((unit) => {
+      const deps = Object.freeze(
+        unit.deps.map(([key, dep]) =>
+          Object.freeze({ key, serviceId: dep.id }),
+        ),
+      );
+      const optDeps = Object.freeze(
+        unit.optDeps.map(([key, dep]) =>
+          Object.freeze({
+            key,
+            serviceId: dep.id,
+            resolved: providedRefs.has(dep.ref),
+          }),
+        ),
+      );
+      return Object.freeze(
+        unit.kind === "provide"
+          ? {
+              kind: "provide" as const,
+              pluginId: unit.pluginId,
+              serviceId: unit.serviceId,
+              label: unit.label,
+              deps,
+              optDeps,
+            }
+          : {
+              kind: "run" as const,
+              pluginId: unit.pluginId,
+              runName: unit.runName,
+              label: unit.label,
+              deps,
+              optDeps,
+            },
+      );
+    }),
+  );
 }
