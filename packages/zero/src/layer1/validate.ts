@@ -215,19 +215,6 @@ const ABORT_SIGNAL_ABORTED_GETTER = Object.getOwnPropertyDescriptor(
   "aborted",
 )?.get as (() => boolean) | undefined;
 
-const ABORT_SIGNAL_REASON_GETTER = Object.getOwnPropertyDescriptor(
-  AbortSignal.prototype,
-  "reason",
-)?.get as (() => unknown) | undefined;
-
-const ABORT_SIGNAL_ANY =
-  typeof AbortSignal.any === "function"
-    ? (AbortSignal.any as (signals: readonly AbortSignal[]) => AbortSignal)
-    : undefined;
-
-const EVENT_TARGET_ADD_LISTENER = EventTarget.prototype.addEventListener;
-const EVENT_TARGET_REMOVE_LISTENER = EventTarget.prototype.removeEventListener;
-
 /**
  * Reads `AbortSignal.aborted` via the prototype getter when available so own-property
  * shadowing on forged or mutated instances cannot spoof the internal `[[AbortSignal]]` brand.
@@ -236,60 +223,6 @@ export function readAbortSignalAborted(signal: AbortSignal): boolean {
   return ABORT_SIGNAL_ABORTED_GETTER
     ? Boolean(ABORT_SIGNAL_ABORTED_GETTER.call(signal))
     : signal.aborted;
-}
-
-/** Defensively reads `AbortSignal.reason` via the prototype getter without throwing. */
-export function tryReadAbortSignalReason(
-  signal: AbortSignal,
-): { readonly ok: true; readonly reason: unknown } | { readonly ok: false } {
-  try {
-    const reason: unknown = ABORT_SIGNAL_REASON_GETTER
-      ? ABORT_SIGNAL_REASON_GETTER.call(signal)
-      : signal.reason;
-    return { ok: true, reason };
-  } catch {
-    return { ok: false };
-  }
-}
-
-/**
- * Subscribes a single-shot callback for genuine aborts of `signal` and returns an idempotent disposer.
- * Prefers an isolated dependent signal via `AbortSignal.any([signal])` so propagation follows
- * `AbortSignal`'s internal abort algorithms rather than `signal`'s public event listener chain
- * (immune to `stopImmediatePropagation()` and synthetic `dispatchEvent(new Event("abort"))`).
- * Falls back to a guarded non-`once` `EventTarget.prototype` listener when `AbortSignal.any` is unavailable.
- */
-export function addAbortListenerOnce(
-  signal: AbortSignal,
-  listener: () => void,
-): () => void {
-  let target: AbortSignal | null = ABORT_SIGNAL_ANY
-    ? ABORT_SIGNAL_ANY.call(AbortSignal, [signal])
-    : signal;
-
-  const detach = (): void => {
-    const currentTarget = target;
-    if (currentTarget === null) {
-      return;
-    }
-    target = null;
-    try {
-      EVENT_TARGET_REMOVE_LISTENER.call(currentTarget, "abort", onAbort);
-    } catch {
-      // Best-effort listener cleanup.
-    }
-  };
-
-  const onAbort = (): void => {
-    if (target === null || !readAbortSignalAborted(signal)) {
-      return;
-    }
-    detach();
-    listener();
-  };
-
-  EVENT_TARGET_ADD_LISTENER.call(target, "abort", onAbort);
-  return detach;
 }
 
 /**

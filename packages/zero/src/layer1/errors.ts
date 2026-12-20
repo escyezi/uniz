@@ -257,6 +257,33 @@ export function formatDisposeFailure(failure: DisposeFailure): string {
   return `${owner} hook[${failure.hookIndex}]: ${formatErrorSummary(failure.error)}`;
 }
 
+/** Input describing a duplicate static service registration or binding conflict. */
+export interface DuplicateServiceErrorInput {
+  readonly serviceId: string;
+  readonly pluginId: string;
+  readonly existingPluginId: string;
+  readonly sameReference: boolean;
+  readonly verb: "provided" | "bound";
+}
+
+/** Creates a structured `DUPLICATE_SERVICE` error with consistent messaging and details. */
+export function createDuplicateServiceError(
+  input: DuplicateServiceErrorInput,
+): ZeroError<"DUPLICATE_SERVICE"> {
+  const { serviceId, pluginId, existingPluginId, sameReference, verb } = input;
+  const message = sameReference
+    ? `Service "${serviceId}" is already ${verb} by plugin "${existingPluginId}".`
+    : `Service id "${serviceId}" is already ${verb} by plugin "${existingPluginId}" (different ServiceDefinition reference).`;
+  return new ZeroError("DUPLICATE_SERVICE", message, {
+    details: {
+      serviceId,
+      pluginId,
+      existingPluginId,
+      sameReference,
+    },
+  });
+}
+
 /** Creates an aggregated `DISPOSE_FAILED` error for pure teardown operations. */
 export function createDisposeError(
   operation: string,

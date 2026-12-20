@@ -240,17 +240,11 @@ export interface HostOptions {
   readonly onEventError?: (error: unknown, event: HostEvent) => void;
 }
 
-/** Validated and snapshotted `createHost(options?)` callbacks. */
-export interface ValidatedHostOptions {
-  readonly onEvent?: (event: HostEvent) => void;
-  readonly onEventError?: (error: unknown, event: HostEvent) => void;
-}
-
 /** Internal safe synchronous event emitter. */
 export type HostEventEmitter = (event: HostEvent) => void;
 
 /** Validates and snapshots `createHost(options?)` in a single read per property. */
-export function validateHostOptions(options: unknown): ValidatedHostOptions {
+export function validateHostOptions(options: unknown): HostOptions {
   if (options === undefined) {
     return {};
   }
@@ -329,7 +323,7 @@ function freezeHostEvent(event: HostEvent): HostEvent {
 
 /** Creates an isolated, re-entrancy-guarded event emitter when `onEvent` is configured, or `undefined` otherwise. */
 export function createHostEventEmitter(
-  options: ValidatedHostOptions,
+  options: HostOptions,
   runObserver: (fn: () => void) => void,
 ): HostEventEmitter | undefined {
   const { onEvent, onEventError } = options;

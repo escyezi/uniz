@@ -5,6 +5,7 @@ import {
   defineDynamicPlugin,
   defineService,
   defineStaticPlugin,
+  type HostEvent,
   type StaticPluginDefinition,
   ZeroError,
   type ZeroErrorCode,
@@ -840,5 +841,112 @@ describe("layer1 host boot lifecycle", () => {
       },
     ]);
     expect(unprintableRollback.message).toContain("[unprintable error]");
+  });
+
+  test("commits empty and synchronous boot on the first microtask and snapshots staticPlugins only once", async () => {
+    // 1. Empty boot commits "booted" after a single microtask turn (Plan 2 Option A).
+    const emptyHost = createHost();
+    const emptyBootP = emptyHost.boot([]);
+    expect(emptyHost.phase()).toBe("booting");
+    await Promise.resolve();
+    expect(emptyHost.phase()).toBe("booted");
+    await emptyBootP;
+    await emptyHost.shutdown();
+    expect(emptyHost.phase()).toBe("stopped");
+
+    // 2. Synchronous plugin boot hides state while booting, commits on the first microtask,
+    //    and iterates staticPlugins only once.
+    let iteratorReads = 0;
+    const svc = defineService<string>("core:single-copy");
+    const plugins = new Proxy(
+      [
+        defineStaticPlugin("core", (boot) => {
+          boot.provide(svc, { create: () => "ok" });
+        }),
+      ],
+      {
+        get(target, prop, receiver) {
+          if (prop === Symbol.iterator) {
+            iteratorReads += 1;
+          }
+          return Reflect.get(target, prop, receiver) as unknown;
+        },
+      },
+    );
+
+    const host = createHost();
+    const bootP = host.boot(plugins);
+    expect(host.phase()).toBe("booting");
+    expect(host.inspect()).toEqual({
+      phase: "booting",
+      staticPlugins: [],
+      services: [],
+      dynamicPlugins: [],
+    });
+
+    await Promise.resolve();
+    expect(host.phase()).toBe("booted");
+    expect(iteratorReads).toBe(1);
+    expect(host.use(svc)).toBe("ok");
+    await bootP;
+    await host.shutdown();
+    expect(host.phase()).toBe("stopped");
+  });
+
+  test("keeps boot() in booting until async settlement when staticPlugins Symbol.iterator throws or Proxy is revoked", async () => {
+    // 1. Throwing Symbol.iterator on a real array.
+    const iterErr = new Error("iterator failure");
+    const badList: StaticPluginDefinition[] = [];
+    Object.defineProperty(badList, Symbol.iterator, {
+      configurable: true,
+      value() {
+        throw iterErr;
+      },
+    });
+
+    const events: HostEvent[] = [];
+    const host = createHost({
+      onEvent: (event) => events.push(event),
+    });
+
+    const bootP = host.boot(badList);
+    // Consistent with non-array and plugin validation errors: still booting synchronously on return.
+    expect(host.phase()).toBe("booting");
+    expect(events).toEqual([
+      { type: "phase:change", from: "created", to: "booting" },
+      { type: "boot:start", pluginCount: 0 },
+    ]);
+    await expectRejectCode(host.shutdown(), "INVALID_PHASE");
+
+    await expect(bootP).rejects.toBe(iterErr);
+    expect(host.phase()).toBe("stopped");
+    expect(events).toEqual([
+      { type: "phase:change", from: "created", to: "booting" },
+      { type: "boot:start", pluginCount: 0 },
+      { type: "phase:change", from: "booting", to: "stopped" },
+      { type: "boot:end", ok: false, error: iterErr },
+    ]);
+
+    // 2. Revoked Proxy throws TypeError during Array.isArray(), yet still settles asynchronously with paired events.
+    const revocable = Proxy.revocable<StaticPluginDefinition[]>([], {});
+    revocable.revoke();
+    const revokedEvents: HostEvent[] = [];
+    const revokedHost = createHost({
+      onEvent: (event) => revokedEvents.push(event),
+    });
+    const revokedBootP = revokedHost.boot(revocable.proxy);
+    expect(revokedHost.phase()).toBe("booting");
+    expect(revokedEvents).toEqual([
+      { type: "phase:change", from: "created", to: "booting" },
+      { type: "boot:start", pluginCount: 0 },
+    ]);
+    await expect(revokedBootP).rejects.toBeInstanceOf(TypeError);
+    expect(revokedHost.phase()).toBe("stopped");
+    expect(revokedEvents.map((e) => e.type)).toEqual([
+      "phase:change",
+      "boot:start",
+      "phase:change",
+      "boot:end",
+    ]);
   });
 });

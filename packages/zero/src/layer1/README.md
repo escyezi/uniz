@@ -262,9 +262,9 @@ export class ZeroError<C extends ZeroErrorCode = ZeroErrorCode> extends Error {
 
 ### 导出边界
 - `packages/zero/src/layer1/index.ts` 是 Layer 1 唯一公开门面，运行时仅导出 `ZeroError` 与 `createHost`（其余全部为 `type`-only），由包根 `src/index.ts` 与 Layer 0、Layer 2 一并汇总对外暴露。
-- `dynamic_runtime.ts`、`observer.ts`、`phase.ts`、`planner.ts`、`registry.ts`、`scope.ts`、`static_runtime.ts`、`validate.ts` 及 `errors.ts` / `host.ts` 内部辅助函数均为模块私有实现，由 Sheriff Barrel 封装规则禁止任何跨层深导。
+- `dynamic_runtime.ts`、`observer.ts`、`phase.ts`、`planner.ts`、`registry.ts`、`scope.ts`、`start_cancellation.ts`、`static_runtime.ts`、`validate.ts` 及 `errors.ts` / `host.ts` 内部辅助函数均为模块私有实现，由 Sheriff Barrel 封装规则禁止任何跨层深导。
 
 ### 核心设计取舍
 - **宿主实例一次性单调生命周期**：`boot()` 或 `start()` 任一环节失败即回滚并进入 `stopped`，避免半初始化或半启动状态复用。
 - **不新增 `host.has()` / `host.replace()`**：因 `create()` 已禁止返回 `undefined`，`host.tryUse(svc) !== undefined` 精确等价于 `has()`；动态热替换策略交由上层控制面按业务编排。
-- **透传 Web 标准 `AbortSignal`，不内置时钟 / `traceId` / 进程信号**：`start()` 与 `shutdown()` 仅接收可选 Web 标准 `AbortSignal` 驱动取消与快速收尾，不引入定时器或 `node:process` 依赖，保持纯内存确定性核心；调用边界的 `AsyncLocalStorage` 上下文可自动穿透所有同步与串行异步回调。
+- **透传 Web 标准 `AbortSignal`，不内置时钟 / `traceId` / 进程信号**：`start()` 与 `shutdown()` 仅接收可选 Web 标准 `AbortSignal` 驱动取消与快速收尾，不引入定时器或 `node:process` 依赖，保持纯内存确定性核心；运行基线面向最新 Bun 等支持 ES2024 与现代 WHATWG Web 标准（含 `Promise.withResolvers` 与 `AbortSignal.any`）的环境，不维护旧运行时降级分支；调用边界的 `AsyncLocalStorage` 上下文可自动穿透所有同步与串行异步回调。

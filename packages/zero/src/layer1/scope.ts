@@ -6,6 +6,7 @@ import type {
   MountContext,
 } from "../layer0/index.ts";
 import {
+  createDuplicateServiceError,
   type DynamicDisposeFailure,
   type StaticDisposeFailure,
   type StaticStopFailure,
@@ -82,12 +83,146 @@ function createRevocation(
   };
 }
 
+interface BootCollectorState {
+  readonly collectedUnits: BootUnit[];
+  readonly providerByRef: Map<AnyServiceDefinition, string>;
+  readonly providerById: Map<string, string>;
+  readonly assertCollecting: (action: string, operation: string) => void;
+}
+
+/**
+ * Top-level helper so `BootRegisterContext` closures never inherit `createBootCollector()`'s
+ * lexical environment; clearing `stateSlot` on revoke completely severs references to collected units.
+ */
+function createBootRegisterScope(
+  pluginId: string,
+  initialState: BootCollectorState,
+): {
+  readonly ctx: BootRegisterContext;
+  readonly revoke: () => void;
+} {
+  const { assertActive, revoke: revokeFlag } = createRevocation(
+    `BootRegisterContext for plugin "${pluginId}"`,
+    { contextKind: "boot_register", pluginId },
+  );
+  let stateSlot: BootCollectorState | null = initialState;
+  let seenRunNamesSlot: Set<string> | null = new Set<string>();
+
+  const revoke = (): void => {
+    revokeFlag();
+    stateSlot = null;
+    seenRunNamesSlot = null;
+  };
+
+  const ctx: BootRegisterContext = Object.freeze({
+    id: pluginId,
+
+    provide(service: unknown, spec: unknown) {
+      assertActive();
+      const state = stateSlot!;
+      state.assertCollecting(
+        `call boot.provide() for plugin "${pluginId}"`,
+        "boot.provide()",
+      );
+
+      const validatedService = validateService(
+        service,
+        `plugin "${pluginId}" boot.provide`,
+      );
+      const label = `service "${validatedService.id}" (plugin "${pluginId}")`;
+      const validatedSpec = validateSpec<ProvideUnit["create"]>(
+        spec,
+        "create",
+        "provide",
+        label,
+      );
+
+      const existingRefPluginId = state.providerByRef.get(validatedService.ref);
+      if (existingRefPluginId !== undefined) {
+        throw createDuplicateServiceError({
+          serviceId: validatedService.id,
+          pluginId,
+          existingPluginId: existingRefPluginId,
+          sameReference: true,
+          verb: "provided",
+        });
+      }
+      const existingIdPluginId = state.providerById.get(validatedService.id);
+      if (existingIdPluginId !== undefined) {
+        throw createDuplicateServiceError({
+          serviceId: validatedService.id,
+          pluginId,
+          existingPluginId: existingIdPluginId,
+          sameReference: false,
+          verb: "provided",
+        });
+      }
+
+      const unit: ProvideUnit = {
+        kind: "provide",
+        pluginId,
+        service: validatedService.ref,
+        serviceId: validatedService.id,
+        label,
+        deps: validatedSpec.deps,
+        optDeps: validatedSpec.optDeps,
+        create: validatedSpec.fn,
+      };
+      state.providerByRef.set(validatedService.ref, pluginId);
+      state.providerById.set(validatedService.id, pluginId);
+      state.collectedUnits.push(unit);
+    },
+
+    run(name: unknown, spec: unknown) {
+      assertActive();
+      const state = stateSlot!;
+      const seenRunNames = seenRunNamesSlot!;
+      state.assertCollecting(
+        `call boot.run() for plugin "${pluginId}"`,
+        "boot.run()",
+      );
+
+      const runName = assertValidId(
+        name,
+        `plugin "${pluginId}" boot.run`,
+        "name",
+      );
+      const label = `boot.run "${runName}" (plugin "${pluginId}")`;
+      const validatedSpec = validateSpec<RunUnit["execute"]>(
+        spec,
+        "execute",
+        "run",
+        label,
+      );
+      if (seenRunNames.has(runName)) {
+        throw new ZeroError(
+          "DUPLICATE_RUN",
+          `Boot run "${runName}" is already registered in plugin "${pluginId}".`,
+          { details: { runName, pluginId } },
+        );
+      }
+      seenRunNames.add(runName);
+      state.collectedUnits.push({
+        kind: "run",
+        pluginId,
+        runName,
+        label,
+        deps: validatedSpec.deps,
+        optDeps: validatedSpec.optDeps,
+        execute: validatedSpec.fn,
+      });
+    },
+  });
+
+  return { ctx, revoke };
+}
+
 /** Creates an isolated `BootCollector` for one static boot registration pass. */
 export function createBootCollector(): BootCollector {
   let currentPhase: BootCollectorPhase = "collecting";
   const collectedUnits: BootUnit[] = [];
-  const providerByRef = new Map<AnyServiceDefinition, ProvideUnit>();
-  const providerById = new Map<string, ProvideUnit>();
+  const providerByRef = new Map<AnyServiceDefinition, string>();
+  const providerById = new Map<string, string>();
 
   const assertCollecting = (action: string, operation: string): void => {
     if (currentPhase !== "collecting") {
@@ -97,6 +232,13 @@ export function createBootCollector(): BootCollector {
         { details: { operation, phase: currentPhase } },
       );
     }
+  };
+
+  const collectorState: BootCollectorState = {
+    collectedUnits,
+    providerByRef,
+    providerById,
+    assertCollecting,
   };
 
   return {
@@ -112,121 +254,7 @@ export function createBootCollector(): BootCollector {
         `open BootRegisterContext for plugin "${pluginId}"`,
         "collector.createScope()",
       );
-
-      const { assertActive, revoke } = createRevocation(
-        `BootRegisterContext for plugin "${pluginId}"`,
-        { contextKind: "boot_register", pluginId },
-      );
-      const seenRunNames = new Set<string>();
-
-      const ctx: BootRegisterContext = Object.freeze({
-        id: pluginId,
-
-        provide(service: unknown, spec: unknown) {
-          assertActive();
-          assertCollecting(
-            `call boot.provide() for plugin "${pluginId}"`,
-            "boot.provide()",
-          );
-
-          const validatedService = validateService(
-            service,
-            `plugin "${pluginId}" boot.provide`,
-          );
-          const label = `service "${validatedService.id}" (plugin "${pluginId}")`;
-          const validatedSpec = validateSpec<ProvideUnit["create"]>(
-            spec,
-            "create",
-            "provide",
-            label,
-          );
-
-          const existingRef = providerByRef.get(validatedService.ref);
-          if (existingRef) {
-            throw new ZeroError(
-              "DUPLICATE_SERVICE",
-              `Service "${validatedService.id}" is already provided by plugin "${existingRef.pluginId}".`,
-              {
-                details: {
-                  serviceId: validatedService.id,
-                  pluginId,
-                  existingPluginId: existingRef.pluginId,
-                  sameReference: true,
-                },
-              },
-            );
-          }
-          const existingId = providerById.get(validatedService.id);
-          if (existingId) {
-            throw new ZeroError(
-              "DUPLICATE_SERVICE",
-              `Service id "${validatedService.id}" is already provided by plugin "${existingId.pluginId}" (different ServiceDefinition reference).`,
-              {
-                details: {
-                  serviceId: validatedService.id,
-                  pluginId,
-                  existingPluginId: existingId.pluginId,
-                  sameReference: false,
-                },
-              },
-            );
-          }
-
-          const unit: ProvideUnit = {
-            kind: "provide",
-            pluginId,
-            service: validatedService.ref,
-            serviceId: validatedService.id,
-            label,
-            deps: validatedSpec.deps,
-            optDeps: validatedSpec.optDeps,
-            create: validatedSpec.fn,
-          };
-          providerByRef.set(validatedService.ref, unit);
-          providerById.set(validatedService.id, unit);
-          collectedUnits.push(unit);
-        },
-
-        run(name: unknown, spec: unknown) {
-          assertActive();
-          assertCollecting(
-            `call boot.run() for plugin "${pluginId}"`,
-            "boot.run()",
-          );
-
-          const runName = assertValidId(
-            name,
-            `plugin "${pluginId}" boot.run`,
-            "name",
-          );
-          const label = `boot.run "${runName}" (plugin "${pluginId}")`;
-          const validatedSpec = validateSpec<RunUnit["execute"]>(
-            spec,
-            "execute",
-            "run",
-            label,
-          );
-          if (seenRunNames.has(runName)) {
-            throw new ZeroError(
-              "DUPLICATE_RUN",
-              `Boot run "${runName}" is already registered in plugin "${pluginId}".`,
-              { details: { runName, pluginId } },
-            );
-          }
-          seenRunNames.add(runName);
-          collectedUnits.push({
-            kind: "run",
-            pluginId,
-            runName,
-            label,
-            deps: validatedSpec.deps,
-            optDeps: validatedSpec.optDeps,
-            execute: validatedSpec.fn,
-          });
-        },
-      });
-
-      return { ctx, revoke };
+      return createBootRegisterScope(pluginId, collectorState);
     },
 
     finish(): readonly BootUnit[] {
@@ -310,18 +338,28 @@ export function createMountScope(
   readonly hooks: readonly SyncDisposeHook[];
   readonly revoke: () => void;
 } {
-  const { assertActive, revoke } = createRevocation(
+  const { assertActive, revoke: revokeFlag } = createRevocation(
     `MountContext for dynamic plugin "${pluginId}"`,
     { contextKind: "mount", pluginId },
   );
+  // Keep registry and hook stack off `ctx` closures via nullable slots so a retained revoked
+  // `MountContext` cannot pin its own plugin's `onDispose` hooks or the registry after unmount/shutdown.
+  let registrySlot: ReadonlyServiceRegistry | null = registry;
   const hooks: SyncDisposeHook[] = [];
+  let hooksSlot: SyncDisposeHook[] | null = hooks;
+
+  const revoke = (): void => {
+    revokeFlag();
+    registrySlot = null;
+    hooksSlot = null;
+  };
 
   const ctx: MountContext = Object.freeze({
     id: pluginId,
 
     use<T>(service: unknown): T {
       assertActive();
-      return registry.getRequired<T>(
+      return registrySlot!.getRequired<T>(
         service,
         `Dynamic plugin "${pluginId}" ctx.use()`,
       );
@@ -329,7 +367,7 @@ export function createMountScope(
 
     tryUse<T>(service: unknown): T | undefined {
       assertActive();
-      return registry.getOptional<T>(
+      return registrySlot!.getOptional<T>(
         service,
         `Dynamic plugin "${pluginId}" ctx.tryUse()`,
       );
@@ -338,7 +376,7 @@ export function createMountScope(
     onDispose(hook: SyncDisposeHook) {
       assertActive();
       assertHookFunction(hook, `Dynamic plugin "${pluginId}"`);
-      hooks.push(hook);
+      hooksSlot!.push(hook);
     },
   });
 
@@ -353,7 +391,8 @@ export function runSyncDisposeHooks(
   const failures: DynamicDisposeFailure[] = [];
   for (let i = hooks.length - 1; i >= 0; i--) {
     try {
-      const result: unknown = hooks[i]!();
+      const hook = hooks[i]!;
+      const result: unknown = hook();
       assertNotThenable(result, `Dynamic plugin "${pluginId}" onDispose()`, {
         pluginId,
         hookIndex: i,

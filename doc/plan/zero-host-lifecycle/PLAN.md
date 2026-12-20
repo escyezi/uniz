@@ -277,7 +277,7 @@ export interface HostShutdownOptions {
    - **优先级 2（未被 `shutdown()` 抢占，但在 `onStart` 阶段结束前外部 `options.signal.aborted === true`）**：统一构造 `primaryError = ZeroError("START_ABORTED", ..., { cause, details: { reason: "signal" } })`——若 `hookThrew === true` 且 `!Object.is(hookError, userSignalReason)` 则 `cause` 取 `hookError`，否则取 `userSignalReason`（若读取 `userSignal.reason` 抛错则安全忽略、省略 `cause`，确保调用 `signal.throwIfAborted()` 与忽略 signal 直接返回的钩子行为一致）；随后走第 3 步回滚规则（脏回滚再包为 `ROLLBACK_FAILED`）。
    - **优先级 3（未被中止且钩子抛错）**：原样将钩子抛出的值作为 `primaryError`（完整兼容 `undefined`、原始值与不可打印对象）。
 6. **外部 `options.signal` 与内部 `AbortController` 桥接及默认信号**：
-   - 优先通过 `AbortSignal.any([userSignal])` 构造隔离的内部派生信号桥接真实中止（沿 `AbortSignal` 内部中止算法传播，不受外部 `stopImmediatePropagation()` 与手动派发 `dispatchEvent(new Event("abort"))` 影响），在不支持 `AbortSignal.any` 的旧运行时自动降级为带 `AbortSignal.prototype.aborted` 校验的非 `once` `EventTarget.prototype` 监听；以外部信号实际的 `AbortSignal.prototype.aborted` 状态作为唯一取消真值来源，读取 `userSignal.reason` 同样优先使用 `AbortSignal.prototype` 访问器并做防御性容错，在切至 `"running"` 的同一同步步骤内（或进入回滚/停机前）解绑并释放桥接，零监听器泄漏且兼容全运行时；
+   - 直接通过 `AbortSignal.any([userSignal])` 构造隔离的内部派生信号桥接真实中止（沿 `AbortSignal` 内部中止算法传播，不受外部 `stopImmediatePropagation()` 与手动派发 `dispatchEvent(new Event("abort"))` 影响；目标运行环境为最新 Bun 等支持 `AbortSignal.any` 与 `Promise.withResolvers` 的现代运行时，不维护无 `AbortSignal.any` 的旧运行时降级分支）；以外部信号实际的 `AbortSignal.prototype.aborted` 状态作为唯一取消真值来源，读取 `userSignal.reason` 同样优先使用 `AbortSignal.prototype` 访问器并做防御性容错，在切至 `"running"` 的同一同步步骤内（或进入回滚/停机前）解绑并释放桥接，零监听器泄漏；
    - 未传 `options.signal` 时，**每次停机或回滚按需单次创建全新的 `new AbortController().signal`**（**禁止使用模块级共享常量**，避免任意 `onStop` 钩子注册 `abort` 监听未移除导致跨 `Host` 闭包泄漏或实例属性污染），并在切至 `"stopped"` 时释放全部信号引用。
 
 ### 3.4 错误体系与可观测性更新

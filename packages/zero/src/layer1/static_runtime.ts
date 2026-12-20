@@ -35,7 +35,6 @@ export type StaticRuntimePhase =
   | "booted"
   | "starting"
   | "running"
-  | "halting"
   | "stopping"
   | "stopped"
   | "disposing"
@@ -53,13 +52,7 @@ export interface StaticStartContext {
 
 /** Structured outcome returned by `StaticRuntime.start()`. */
 export type StaticStartOutcome =
-  | { readonly ok: true }
-  | {
-      readonly ok: false;
-      readonly hookThrew: boolean;
-      readonly hookError: unknown;
-      readonly error: unknown;
-    };
+  { readonly ok: true } | { readonly ok: false; readonly error: unknown };
 
 /**
  * Manages the static plugin lifecycle: validation, synchronous registration collection,
@@ -94,14 +87,15 @@ export interface StaticRuntime {
    * Runs registered `onStart` hooks in topological + unit FIFO order, recording entered units
    * with `onStop` hooks (including passive drain units without `onStart`).
    * Transfers ownership of `lifecycleEntries` at entry so `startHooks` are released upon exit.
-   * Transitions `"booted" -> "starting" -> "running"` on success or `"halting"` on error/abort.
+   * Transitions `"booted" -> "starting" -> "running"` on both success and failure/abort, with
+   * `enteredStopEntries` tracking the exact subset of entered units eligible for `stop()`.
    */
   start(context: StaticStartContext): Promise<StaticStartOutcome>;
 
   /**
    * Runs `onStop(signal)` for all entered units in strict reverse topological + unit LIFO order
    * (best-effort), returning all attributed failures in occurrence order without throwing.
-   * Allowed in `"running"` and `"halting"`; idempotent `[]` in `"stopped"` and `"disposed"`.
+   * Allowed in `"running"`; idempotent `[]` in `"stopped"` and `"disposed"`.
    */
   stop(
     signal: AbortSignal,
@@ -113,7 +107,7 @@ export interface StaticRuntime {
    * binding registry, unused lifecycle hooks, and reserved plugin ids, and transitions to `"disposed"`.
    * - In `"idle"`, clears synchronously without awaiting and resolves `[]`;
    * - In `"disposed"`, resolves `[]` idempotently;
-   * - In `"booted"`, `"running"`, `"halting"`, or `"stopped"`, returns all attributed dispose failures
+   * - In `"booted"`, `"running"`, or `"stopped"`, returns all attributed dispose failures
    *   in occurrence order without throwing (best-effort);
    * - In in-progress phases (`"booting"`, `"starting"`, `"stopping"`, `"disposing"`), rejects with `INVALID_PHASE`.
    */
@@ -146,17 +140,10 @@ interface StaticStopEntry {
 const EMPTY_PLUGIN_IDS: ReadonlySet<string> = new Set();
 const EMPTY_STRING_LIST: readonly string[] = Object.freeze([]);
 
-function validateStaticPlugins(
-  staticPlugins: readonly StaticPluginDefinition[],
-): {
+function validateStaticPlugins(list: readonly StaticPluginDefinition[]): {
   readonly validatedPlugins: readonly ValidatedStaticPlugin[];
   readonly pluginIds: ReadonlySet<string>;
 } {
-  const list = assertArray<StaticPluginDefinition>(
-    staticPlugins,
-    "boot(staticPlugins)",
-  );
-
   const validatedPlugins: ValidatedStaticPlugin[] = [];
   const seenPluginRefs = new Set<StaticPluginDefinition>();
   const seenPluginIds = new Set<string>();
@@ -226,7 +213,9 @@ export function createStaticRuntime(
     for (const vp of validatedPlugins) {
       const scope = collector.createScope(vp.id);
       try {
-        const result: unknown = vp.fn(scope.ctx);
+        // Call plugin callbacks as plain functions so `this` never exposes runtime records.
+        const register = vp.fn;
+        const result: unknown = register(scope.ctx);
         assertNotThenable(result, `Static plugin "${vp.id}" register()`, {
           pluginId: vp.id,
         });
@@ -319,8 +308,29 @@ export function createStaticRuntime(
       let executionStarted = false;
 
       try {
-        const { validatedPlugins, pluginIds } =
-          validateStaticPlugins(staticPlugins);
+        let snapshot: readonly StaticPluginDefinition[] | undefined;
+        let snapshotError: unknown;
+        let hasSnapshotError = false;
+        try {
+          snapshot = assertArray<StaticPluginDefinition>(
+            staticPlugins,
+            "boot(staticPlugins)",
+          );
+        } catch (error) {
+          hasSnapshotError = true;
+          snapshotError = error;
+        }
+        emit?.({
+          type: "boot:start",
+          pluginCount: snapshot?.length ?? 0,
+        });
+        if (hasSnapshotError) {
+          throw snapshotError;
+        }
+
+        const { validatedPlugins, pluginIds } = validateStaticPlugins(
+          snapshot!,
+        );
         const planned = planStaticBoot(collectStaticUnits(validatedPlugins));
 
         if (emit) {
@@ -356,10 +366,8 @@ export function createStaticRuntime(
           try {
             let result: unknown;
             try {
-              const rawResult: unknown =
-                unit.kind === "provide"
-                  ? unit.create(scope.ctx)
-                  : unit.execute(scope.ctx);
+              const run = unit.kind === "provide" ? unit.create : unit.execute;
+              const rawResult: unknown = run(scope.ctx);
               // Avoid yielding a microtask for synchronous callbacks so `scope.revoke()` runs immediately on return,
               // and read `.then` at most once for custom thenables to prevent getter TOCTOU drift.
               if (rawResult instanceof Promise) {
@@ -480,105 +488,100 @@ export function createStaticRuntime(
       currentPhase = "starting";
       // Transfer ownership immediately so all startHooks and unentered stopHooks drop out of scope on exit.
       const entries = lifecycleEntries.splice(0);
-      let startUnitCount = 0;
-      for (const entry of entries) {
-        if (entry.startHooks.length > 0) {
-          startUnitCount += 1;
+      try {
+        if (emit) {
+          let startUnitCount = 0;
+          for (const entry of entries) {
+            if (entry.startHooks.length > 0) {
+              startUnitCount += 1;
+            }
+          }
+          emit({
+            type: "start:start",
+            unitCount: startUnitCount,
+          });
         }
-      }
 
-      emit?.({
-        type: "start:start",
-        unitCount: startUnitCount,
-      });
+        for (const entry of entries) {
+          if (context.isAborted()) {
+            return {
+              ok: false,
+              error: context.resolveError(false, undefined),
+            };
+          }
 
-      for (const entry of entries) {
+          // Record entered units before running any startHook so passive drain units (stop-only)
+          // and partially started units always run onStop in reverse topological order.
+          if (entry.stopHooks.length > 0) {
+            enteredStopEntries.push({
+              target: entry.target,
+              hooks: entry.stopHooks,
+            });
+          }
+
+          const startHooks = entry.startHooks;
+          if (startHooks.length === 0) {
+            continue;
+          }
+
+          emit?.({
+            type: "static:start:start",
+            unit: entry.target,
+            hookCount: startHooks.length,
+          });
+
+          let hookThrew = false;
+          let hookError: unknown;
+          let skippedHook = false;
+
+          for (const hook of startHooks) {
+            // Check before every hook (including index 0) so a cancellation triggered inside
+            // the `static:start:start` observer prevents even the first hook from running.
+            if (context.isAborted()) {
+              skippedHook = true;
+              break;
+            }
+            try {
+              await hook(context.signal);
+            } catch (error) {
+              hookThrew = true;
+              hookError = error;
+              break;
+            }
+          }
+
+          if (hookThrew || skippedHook) {
+            const resolvedError = context.resolveError(hookThrew, hookError);
+            emit?.({
+              type: "static:start:end",
+              unit: entry.target,
+              ok: false,
+              error: resolvedError,
+            });
+            return {
+              ok: false,
+              error: resolvedError,
+            };
+          }
+
+          emit?.({
+            type: "static:start:end",
+            unit: entry.target,
+            ok: true,
+          });
+        }
+
         if (context.isAborted()) {
-          currentPhase = "halting";
           return {
             ok: false,
-            hookThrew: false,
-            hookError: undefined,
             error: context.resolveError(false, undefined),
           };
         }
 
-        // Record entered units before running any startHook so passive drain units (stop-only)
-        // and partially started units always run onStop in reverse topological order.
-        if (entry.stopHooks.length > 0) {
-          enteredStopEntries.push({
-            target: entry.target,
-            hooks: entry.stopHooks,
-          });
-        }
-
-        const startHooks = entry.startHooks;
-        if (startHooks.length === 0) {
-          continue;
-        }
-
-        emit?.({
-          type: "static:start:start",
-          unit: entry.target,
-          hookCount: startHooks.length,
-        });
-
-        let hookThrew = false;
-        let hookError: unknown;
-        let skippedHook = false;
-
-        for (let i = 0; i < startHooks.length; i++) {
-          // Check before every hook (including index 0) so a cancellation triggered inside
-          // the `static:start:start` observer prevents even the first hook from running.
-          if (context.isAborted()) {
-            skippedHook = true;
-            break;
-          }
-          try {
-            await startHooks[i]!(context.signal);
-          } catch (error) {
-            hookThrew = true;
-            hookError = error;
-            break;
-          }
-        }
-
-        if (hookThrew || skippedHook) {
-          const resolvedError = context.resolveError(hookThrew, hookError);
-          emit?.({
-            type: "static:start:end",
-            unit: entry.target,
-            ok: false,
-            error: resolvedError,
-          });
-          currentPhase = "halting";
-          return {
-            ok: false,
-            hookThrew,
-            hookError,
-            error: resolvedError,
-          };
-        }
-
-        emit?.({
-          type: "static:start:end",
-          unit: entry.target,
-          ok: true,
-        });
+        return { ok: true };
+      } finally {
+        currentPhase = "running";
       }
-
-      if (context.isAborted()) {
-        currentPhase = "halting";
-        return {
-          ok: false,
-          hookThrew: false,
-          hookError: undefined,
-          error: context.resolveError(false, undefined),
-        };
-      }
-
-      currentPhase = "running";
-      return { ok: true };
     },
 
     async stop(
@@ -588,7 +591,7 @@ export function createStaticRuntime(
       if (currentPhase === "stopped" || currentPhase === "disposed") {
         return [];
       }
-      if (currentPhase !== "running" && currentPhase !== "halting") {
+      if (currentPhase !== "running") {
         throw new ZeroError(
           "INVALID_PHASE",
           `Cannot stop static runtime while phase is "${currentPhase}".`,
@@ -648,7 +651,6 @@ export function createStaticRuntime(
       if (
         currentPhase !== "booted" &&
         currentPhase !== "running" &&
-        currentPhase !== "halting" &&
         currentPhase !== "stopped"
       ) {
         throw new ZeroError(

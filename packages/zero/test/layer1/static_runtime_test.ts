@@ -443,7 +443,7 @@ describe("layer1 static runtime", () => {
     expect(await rt.dispose()).toEqual([]);
   });
 
-  test("start() and stop() enforce sub-state machine, passive drain units, and halting recovery", async () => {
+  test("start() and stop() enforce sub-state machine, passive drain units, and partial-start recovery", async () => {
     const reg = createServiceRegistry();
     const rt = createStaticRuntime(reg);
     const svcA = defineService<string>("core:a");
@@ -547,7 +547,8 @@ describe("layer1 static runtime", () => {
     expect(rt.phase()).toBe("disposed");
     expect(await rt.stop(new AbortController().signal, "shutdown")).toEqual([]);
 
-    // Failure in start() transitions to "halting", rejecting second start() while allowing stop() -> dispose().
+    // Failure in start() transitions to "running" with enteredStopEntries scoped to entered units,
+    // rejecting second start() while allowing stop() -> dispose().
     const reg2 = createServiceRegistry();
     const rt2 = createStaticRuntime(reg2);
     const boom = new Error("start fail");
@@ -581,11 +582,9 @@ describe("layer1 static runtime", () => {
     });
     expect(failedOutcome).toEqual({
       ok: false,
-      hookThrew: true,
-      hookError: boom,
       error: boom,
     });
-    expect(rt2.phase()).toBe("halting");
+    expect(rt2.phase()).toBe("running");
     expect(rt2.stoppableUnitCount()).toBe(1);
     await expectRejectZeroErrorNoSyncThrow(
       () =>

@@ -4,6 +4,7 @@ import {
   defineDynamicPlugin,
   defineService,
   defineStaticPlugin,
+  type HostEvent,
   ZeroError,
   type ZeroErrorCode,
 } from "../../src/index.ts";
@@ -361,5 +362,331 @@ describe("layer1 host shutdown", () => {
     ]);
     expect(err.message).toContain("[unprintable error]");
     expect(host.phase()).toBe("stopped");
+  });
+
+  test("builds DISPOSE_FAILED summary before end-event observers across normal shutdown, start preemption, and rollback join", async () => {
+    // 1. Normal shutdown: mutating error.message inside shutdown:end cannot alter DISPOSE_FAILED.message.
+    {
+      const original = new Error("original-normal");
+      let disposeCalls = 0;
+      const timeline: string[] = [];
+      const host = createHost({
+        onEvent(event: HostEvent) {
+          if (event.type === "shutdown:end") {
+            timeline.push("event:shutdown:end");
+            const first = event.failures[0];
+            if (first && first.error instanceof Error) {
+              first.error.message = "mutated-normal";
+            }
+          }
+        },
+      });
+      await host.boot([
+        defineStaticPlugin("core", (boot) => {
+          boot.run("u", {
+            execute: (ctx) => {
+              ctx.onDispose(() => {
+                disposeCalls += 1;
+                throw original;
+              });
+            },
+          });
+        }),
+      ]);
+
+      const p1 = host.shutdown();
+      const p2 = host.shutdown();
+      expect(p1).toBe(p2);
+      const tracked = p1.then(
+        () => {
+          timeline.push("promise:resolved");
+          return null;
+        },
+        (error: unknown) => {
+          timeline.push("promise:rejected");
+          return error;
+        },
+      );
+      const err1 = await tracked;
+      const err2 = await expectRejectCode(p2, "DISPOSE_FAILED");
+      expect(err1).toBe(err2);
+      expect(err2.message).toContain("original-normal");
+      expect(err2.message).not.toContain("mutated-normal");
+      expect(err2.cause).toBe(original);
+      expect(original.message).toBe("mutated-normal");
+      expect(disposeCalls).toBe(1);
+      expect(timeline).toEqual(["event:shutdown:end", "promise:rejected"]);
+    }
+
+    // 2. Start preemption: shutdown:end observer mutation cannot alter DISPOSE_FAILED.message,
+    //    and first shutdown signal is preserved with start:end -> shutdown:end -> settlement order.
+    {
+      const startGate = createDeferred();
+      const original = new Error("original-preempt");
+      const firstStopAc = new AbortController();
+      const secondStopAc = new AbortController();
+      let receivedStopSignal: AbortSignal | undefined;
+      let disposeCalls = 0;
+      const timeline: string[] = [];
+      const host = createHost({
+        onEvent(event: HostEvent) {
+          if (event.type === "start:end") {
+            timeline.push("event:start:end");
+          } else if (event.type === "shutdown:end") {
+            timeline.push("event:shutdown:end");
+            const first = event.failures[0];
+            if (first && first.error instanceof Error) {
+              first.error.message = "mutated-preempt";
+            }
+          }
+        },
+      });
+      await host.boot([
+        defineStaticPlugin("core", (boot) => {
+          boot.run("u", {
+            execute: (ctx) => {
+              ctx.onStart(async () => {
+                await startGate.promise;
+              });
+              ctx.onStop((signal) => {
+                receivedStopSignal = signal;
+              });
+              ctx.onDispose(() => {
+                disposeCalls += 1;
+                throw original;
+              });
+            },
+          });
+        }),
+      ]);
+
+      const startP = host.start();
+      const shutdownP1 = host.shutdown({ signal: firstStopAc.signal });
+      const shutdownP2 = host.shutdown({ signal: secondStopAc.signal });
+      expect(shutdownP1).toBe(shutdownP2);
+      const trackedShutdown = shutdownP1.then(
+        () => {
+          timeline.push("shutdown:resolved");
+          return null;
+        },
+        (error: unknown) => {
+          timeline.push("shutdown:rejected");
+          return error;
+        },
+      );
+      startGate.resolve();
+
+      await expectRejectCode(startP, "START_ABORTED");
+      const err1 = await trackedShutdown;
+      const err2 = await expectRejectCode(shutdownP2, "DISPOSE_FAILED");
+      expect(err1).toBe(err2);
+      expect(receivedStopSignal).toBe(firstStopAc.signal);
+      expect(err2.message).toContain("original-preempt");
+      expect(err2.message).not.toContain("mutated-preempt");
+      expect(err2.cause).toBe(original);
+      expect(disposeCalls).toBe(1);
+      expect(timeline).toEqual([
+        "event:start:end",
+        "event:shutdown:end",
+        "shutdown:rejected",
+      ]);
+    }
+
+    // 3. Rollback join: start:end observer mutating ROLLBACK_FAILED.details.failures[0].error.message
+    //    cannot alter the joined shutdown()'s DISPOSE_FAILED summary.
+    {
+      const disposeEntered = createDeferred();
+      const disposeGate = createDeferred();
+      const startBoom = new Error("start-boom");
+      const original = new Error("original-rollback");
+      let disposeCalls = 0;
+      const events: HostEvent[] = [];
+      const host = createHost({
+        onEvent(event: HostEvent) {
+          events.push(event);
+          if (
+            event.type === "start:end" &&
+            !event.ok &&
+            event.error instanceof ZeroError &&
+            event.error.is("ROLLBACK_FAILED")
+          ) {
+            const first = event.error.details?.failures[0];
+            if (first && first.error instanceof Error) {
+              first.error.message = "mutated-rollback";
+            }
+          }
+        },
+      });
+      await host.boot([
+        defineStaticPlugin("core", (boot) => {
+          boot.run("u", {
+            execute: (ctx) => {
+              ctx.onStart(async () => {
+                await Promise.resolve();
+                throw startBoom;
+              });
+              ctx.onDispose(async () => {
+                disposeCalls += 1;
+                disposeEntered.resolve();
+                await disposeGate.promise;
+                throw original;
+              });
+            },
+          });
+        }),
+      ]);
+
+      const startP = host.start();
+      await disposeEntered.promise;
+      const joined1 = host.shutdown();
+      const joined2 = host.shutdown();
+      expect(joined1).toBe(joined2);
+      disposeGate.resolve();
+
+      const startErr = await expectRejectCode(startP, "ROLLBACK_FAILED");
+      const shutdownErr1 = await expectRejectCode(joined1, "DISPOSE_FAILED");
+      const shutdownErr2 = await expectRejectCode(joined2, "DISPOSE_FAILED");
+      expect(startErr.cause).toBe(startBoom);
+      expect(shutdownErr1).toBe(shutdownErr2);
+      expect(shutdownErr1.message).toContain("original-rollback");
+      expect(shutdownErr1.message).not.toContain("mutated-rollback");
+      expect(shutdownErr1.cause).toBe(original);
+      expect(disposeCalls).toBe(1);
+      expect(events.some((e) => e.type === "shutdown:start")).toBe(false);
+      expect(events.some((e) => e.type === "shutdown:end")).toBe(false);
+    }
+  });
+
+  test("formats DISPOSE_FAILED during shutting_down so re-entrant shutdown() inside error.message getter shares the in-flight Promise", async () => {
+    const createReentrantError = (
+      label: string,
+      host: ReturnType<typeof createHost>,
+      record: {
+        phases: string[];
+        promises: Promise<void>[];
+      },
+    ): Error => {
+      const err = new Error(label);
+      Object.defineProperty(err, "message", {
+        configurable: true,
+        get() {
+          record.phases.push(host.phase());
+          record.promises.push(host.shutdown());
+          return label;
+        },
+      });
+      return err;
+    };
+
+    // 1. Normal shutdown
+    {
+      const host = createHost();
+      const record = {
+        phases: [] as string[],
+        promises: [] as Promise<void>[],
+      };
+      const reentrantErr = createReentrantError("getter-normal", host, record);
+      await host.boot([
+        defineStaticPlugin("core", (boot) => {
+          boot.run("u", {
+            execute: (ctx) => {
+              ctx.onDispose(() => {
+                throw reentrantErr;
+              });
+            },
+          });
+        }),
+      ]);
+
+      const shutdownP = host.shutdown();
+      const err = await expectRejectCode(shutdownP, "DISPOSE_FAILED");
+      expect(err.cause).toBe(reentrantErr);
+      expect(record.phases).toEqual(["shutting_down"]);
+      expect(record.promises.length).toBe(1);
+      expect(record.promises[0]).toBe(shutdownP);
+      expect(host.phase()).toBe("stopped");
+    }
+
+    // 2. Start preemption
+    {
+      const host = createHost();
+      const gate = createDeferred();
+      const record = {
+        phases: [] as string[],
+        promises: [] as Promise<void>[],
+      };
+      const reentrantErr = createReentrantError("getter-preempt", host, record);
+      await host.boot([
+        defineStaticPlugin("core", (boot) => {
+          boot.run("u", {
+            execute: (ctx) => {
+              ctx.onStart(async () => {
+                await gate.promise;
+              });
+              ctx.onDispose(() => {
+                throw reentrantErr;
+              });
+            },
+          });
+        }),
+      ]);
+
+      const startP = host.start();
+      const shutdownP = host.shutdown();
+      gate.resolve();
+      await expectRejectCode(startP, "START_ABORTED");
+      const err = await expectRejectCode(shutdownP, "DISPOSE_FAILED");
+      expect(err.cause).toBe(reentrantErr);
+      expect(record.phases).toEqual(["shutting_down"]);
+      expect(record.promises.length).toBe(1);
+      expect(record.promises[0]).toBe(shutdownP);
+      expect(host.phase()).toBe("stopped");
+    }
+
+    // 3. Rollback join
+    {
+      const host = createHost();
+      const disposeEntered = createDeferred();
+      const disposeGate = createDeferred();
+      const record = {
+        phases: [] as string[],
+        promises: [] as Promise<void>[],
+      };
+      const reentrantErr = createReentrantError(
+        "getter-rollback",
+        host,
+        record,
+      );
+      await host.boot([
+        defineStaticPlugin("core", (boot) => {
+          boot.run("u", {
+            execute: (ctx) => {
+              ctx.onStart(async () => {
+                await Promise.resolve();
+                throw new Error("start-fail");
+              });
+              ctx.onDispose(async () => {
+                disposeEntered.resolve();
+                await disposeGate.promise;
+                throw reentrantErr;
+              });
+            },
+          });
+        }),
+      ]);
+
+      const startP = host.start();
+      await disposeEntered.promise;
+      const joinedP = host.shutdown();
+      disposeGate.resolve();
+      await expectRejectCode(startP, "ROLLBACK_FAILED");
+      const err = await expectRejectCode(joinedP, "DISPOSE_FAILED");
+      expect(err.cause).toBe(reentrantErr);
+      // Both wrapRollbackError and prepareShutdownSettlement format while still in shutting_down.
+      expect(record.phases.length).toBeGreaterThanOrEqual(2);
+      expect(record.phases.every((p) => p === "shutting_down")).toBe(true);
+      expect(record.promises.every((p) => p === joinedP)).toBe(true);
+      expect(host.phase()).toBe("stopped");
+    }
   });
 });

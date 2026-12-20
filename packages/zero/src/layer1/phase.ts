@@ -16,132 +16,21 @@ export interface HostPhaseControllerOptions {
   readonly onPhaseChange?: (from: HostPhase, to: HostPhase) => void;
 }
 
-/** Callbacks supplied to `HostPhaseController.runBoot()`. */
-export interface BootHandlers {
-  /** Executes static boot while the phase is `"booting"`. */
-  readonly execute: () => Promise<void>;
-  /** Invoked synchronously right after transitioning `"booting" -> "booted"`. */
-  readonly onSuccess?: () => void;
-  /** Invoked synchronously right after transitioning `"booting" -> "stopped"` on failure. */
-  readonly onFailure?: (error: unknown) => void;
-}
-
-/** Interruption controls exposed to `StartHandlers.execute()`. */
-export interface StartExecutionControls {
-  /** Registers the abort callback invoked synchronously outside observer guards if `shutdown()` interrupts `"starting"`. */
-  readonly setInterrupt: (fn: (() => void) | null) => void;
-  /** Reports whether `host.shutdown()` has preempted this `start()` run. */
-  readonly isShutdownInterrupted: () => boolean;
-}
-
-/** Outcome returned by `StartHandlers.execute()`. */
-export type StartExecutionResult =
-  | { readonly ok: true }
-  | { readonly ok: false; readonly primaryError: unknown };
-
-/** Outcome returned by `StartHandlers.rollback()`. */
-export interface StartRollbackResult {
-  /** Final error rejecting `start()` (original primary error on clean rollback, or `ROLLBACK_FAILED`). */
-  readonly startError: unknown;
-  /** Whether rollback cleanup encountered failures that should reject any concurrent `shutdown()`. */
-  readonly hasShutdownError: boolean;
-  /** Error rejecting any concurrent `shutdown()` joined during rollback (e.g. `DISPOSE_FAILED`). */
-  readonly shutdownError?: unknown;
-}
-
-/** Callbacks supplied to `HostPhaseController.runStart()`. */
-export interface StartHandlers<TValidatedOptions = void> {
-  /**
-   * Zero-side-effect preflight options validator executed under the `syncBusy` guard
-   * before transitioning `"booted" -> "starting"`.
-   */
-  readonly validateOptions?: () => TValidatedOptions;
-
-  /** Executes startup hooks while the phase is `"starting"`. */
-  readonly execute: (
-    options: TValidatedOptions,
-    controls: StartExecutionControls,
-  ) => Promise<StartExecutionResult>;
-
-  /**
-   * Optional synchronous finalizer invoked immediately after `execute()` settles, in the exact
-   * same synchronous turn as checking `shutdownInterrupted` and transitioning `"starting" -> "running"`.
-   * When `canCommit` is `true`, may perform a final cancellation check and return `{ ok: false, primaryError }`
-   * to divert to rollback instead of entering `"running"`. Always invoked so external signal bridges
-   * are released before teardown, `"running"`, or rollback.
-   */
-  readonly finalizeExecute?: (
-    canCommit: boolean,
-  ) => StartExecutionResult | undefined;
-
-  /** Invoked synchronously right after transitioning `"starting" -> "running"`. */
-  readonly onSuccess?: () => void;
-
-  /**
-   * Runs 3-stage rollback cleanup after transitioning `"starting" -> "shutting_down"`
-   * when `start()` failed or was aborted by its own signal without `shutdown()` preemption.
-   */
-  readonly rollback: (primaryError: unknown) => Promise<StartRollbackResult>;
-
-  /** Invoked synchronously right after transitioning `"shutting_down" -> "stopped"` after rollback. */
-  readonly onRollbackStopped?: (finalStartError: unknown) => void;
-
-  /** Resolves the `START_ABORTED` error rejecting `start()` when preempted by `shutdown()`. */
-  readonly resolveShutdownAbortError: () => unknown;
-
-  /**
-   * Invoked synchronously right after transitioning `"shutting_down" -> "stopped"` when
-   * `"starting"` was interrupted by `shutdown()`, strictly before `ShutdownHandlers.onStopped`.
-   */
-  readonly onShutdownInterruptedStopped?: (startAbortError: unknown) => void;
-}
-
-/** Callbacks supplied to `HostPhaseController.runShutdown()`. */
-export interface ShutdownHandlers<TValidatedOptions = void> {
-  /**
-   * Zero-side-effect preflight options validator executed under the `syncBusy` guard
-   * in all non-rejected phases (`created`, `booted`, `starting`, `running`, `shutting_down`, `stopped`).
-   */
-  readonly validateOptions?: () => TValidatedOptions;
-
-  /** Runs synchronously after transitioning `"created" -> "stopped"` before boot. */
-  readonly onCreated?: () => void;
-
-  /**
-   * Runs teardown when shutting down from `"booted"`, `"starting"` (after the in-flight start hook settles),
-   * or `"running"`.
-   */
-  readonly teardown: (
-    fromPhase: "booted" | "starting" | "running",
-    options: TValidatedOptions,
-  ) => Promise<void>;
-
-  /** Runs synchronously right after transitioning `"shutting_down" -> "stopped"` and clearing in-flight state. */
-  readonly onStopped?: () => void;
-}
-
 /**
- * Single-control-flow handoff state shared between `runStart()` and `runShutdown()` while
- * phase is `"starting"`. `runShutdown()` only validates options, transitions to `"shutting_down"`,
- * deposits its teardown/onStopped callbacks here, and triggers `interrupt()` synchronously;
- * `runStart()` awaits the in-flight `onStart` hook, runs the deposited teardown on its own
- * async chain, and settles both Promises after transitioning to `"stopped"`.
- */
-interface ActiveStartSession {
-  interrupt: (() => void) | null;
-  shutdownInterrupted: boolean;
-  shutdownTeardown: (() => Promise<void>) | null;
-  shutdownOnStopped: (() => void) | null;
-}
-
-/**
- * Monotonic phase state machine, synchronous plugin/observer re-entrancy guards,
- * `start()` / `shutdown()` interruption coordinator, and in-flight shutdown deduplicator
+ * Monotonic 7-state phase controller and synchronous plugin/observer re-entrancy guard
  * governing all public operations on a Layer 1 `Host`.
  */
 export interface HostPhaseController {
   /** Returns the current monotonic lifecycle phase. */
   phase(): HostPhase;
+
+  /**
+   * Validates the monotonic transition table, updates the current phase,
+   * and synchronously invokes `onPhaseChange(from, to)`.
+   *
+   * @throws {ZeroError} With `INVALID_PHASE` when transitioning from the current phase to `next` is illegal.
+   */
+  transitionTo(next: HostPhase): void;
 
   /**
    * Executes a host observer callback (`onEvent` / `onEventError`) under the observer guard,
@@ -151,24 +40,24 @@ export interface HostPhaseController {
   runObserver(fn: () => void): void;
 
   /**
-   * Transitions `"created" -> "booting"`, awaits `execute`, and settles to `"booted"` on success
-   * or `"stopped"` on failure. Always returns a Promise and never throws synchronously.
+   * Enforces canonical preflight guard priority for async lifecycle operations (`boot`, `start`, `shutdown`):
+   * observer re-entrancy (`REENTRANT_OPERATION`) -> phase legality (`INVALID_PHASE`) -> sync callback
+   * re-entrancy (`REENTRANT_OPERATION`), then optionally executes a zero-side-effect validator under `syncBusy`.
+   *
+   * @throws {ZeroError} With `REENTRANT_OPERATION` or `INVALID_PHASE`, or any error thrown by `validate`.
    */
-  runBoot(handlers: BootHandlers): Promise<void>;
-
-  /**
-   * Validates options with zero side effects under `syncBusy`, transitions `"booted" -> "starting"`,
-   * awaits `execute`, and settles to `"running"` on success or coordinates rollback / `shutdown()`
-   * interruption through `"shutting_down" -> "stopped"`. Always returns a Promise and never throws synchronously.
-   */
-  runStart<TValidatedOptions = void>(
-    handlers: StartHandlers<TValidatedOptions>,
-  ): Promise<void>;
+  runPreflight<T = void>(
+    operation: string,
+    isAllowedPhase: (phase: HostPhase) => boolean,
+    validate?: () => T,
+  ): T;
 
   /**
    * Guards a synchronous mutating host operation (`mount`, `mountAll`, `unmount`) in `"booted"` or `"running"`,
    * rejecting observer re-entrancy (`REENTRANT_OPERATION`), invalid phases (`INVALID_PHASE`),
    * and nested sync plugin re-entrancy (`REENTRANT_OPERATION`).
+   *
+   * @throws {ZeroError} With `REENTRANT_OPERATION` or `INVALID_PHASE`, or any error thrown by `fn`.
    */
   runSyncMutation<T>(operation: string, fn: () => T): T;
 
@@ -177,17 +66,24 @@ export interface HostPhaseController {
    * rejecting observer callbacks (`REENTRANT_OPERATION`) while allowing nested reads
    * during sync plugin callbacks and blocking mutating, start, boot, or shutdown re-entrancy triggered by
    * hostile descriptor getters.
+   *
+   * @throws {ZeroError} With `REENTRANT_OPERATION` or `INVALID_PHASE`, or any error thrown by `fn`.
    */
   runSyncRead<T>(operation: string, fn: () => T): T;
-
-  /**
-   * Orchestrates preflight option validation, phase transitions, `starting` interruption,
-   * and Promise deduplication for `shutdown()`. Always returns a Promise and never throws synchronously.
-   */
-  runShutdown<TValidatedOptions = void>(
-    handlers: ShutdownHandlers<TValidatedOptions>,
-  ): Promise<void>;
 }
+
+const ALLOWED_TRANSITIONS: Readonly<Record<HostPhase, readonly HostPhase[]>> = {
+  created: ["booting", "stopped"],
+  booting: ["booted", "stopped"],
+  booted: ["starting", "shutting_down"],
+  starting: ["running", "shutting_down"],
+  running: ["shutting_down"],
+  shutting_down: ["stopped"],
+  stopped: [],
+};
+
+const isSyncMutationPhase = (phase: HostPhase): boolean =>
+  phase === "booted" || phase === "running";
 
 /** Creates an isolated `HostPhaseController` starting in `"created"`. */
 export function createHostPhaseController(
@@ -196,11 +92,6 @@ export function createHostPhaseController(
   let currentPhase: HostPhase = "created";
   let syncBusy = false;
   let observerDepth = 0;
-
-  let inFlightShutdown: Promise<void> | null = null;
-  let resolveInFlightShutdown: (() => void) | null = null;
-  let rejectInFlightShutdown: ((error: unknown) => void) | null = null;
-  let activeStart: ActiveStartSession | null = null;
 
   const observerReentrantError = (
     operation: string,
@@ -226,55 +117,44 @@ export function createHostPhaseController(
     }
   };
 
-  const transitionTo = (next: HostPhase): void => {
-    const prev = currentPhase;
-    currentPhase = next;
-    options?.onPhaseChange?.(prev, next);
-  };
-
-  const takeInFlightShutdown = (): {
-    readonly resolve: (() => void) | null;
-    readonly reject: ((error: unknown) => void) | null;
-  } => {
-    const resolve = resolveInFlightShutdown;
-    const reject = rejectInFlightShutdown;
-    inFlightShutdown = null;
-    resolveInFlightShutdown = null;
-    rejectInFlightShutdown = null;
-    return { resolve, reject };
-  };
-
-  const finalizeStopped = (
-    initialFailed: boolean,
-    initialError: unknown,
-    callbacks: readonly ((() => void) | undefined)[],
-  ): { readonly failed: boolean; readonly error: unknown } => {
-    let failed = initialFailed;
-    let error = initialError;
-    try {
-      transitionTo("stopped");
-    } catch (e) {
-      if (!failed) {
-        failed = true;
-        error = e;
-      }
+  const assertCanEnter = (
+    operation: string,
+    isAllowedPhase: (phase: HostPhase) => boolean,
+  ): void => {
+    assertNotObserver(operation);
+    if (!isAllowedPhase(currentPhase)) {
+      throw new ZeroError(
+        "INVALID_PHASE",
+        `Cannot call ${operation} while host phase is "${currentPhase}".`,
+        { details: { operation, phase: currentPhase } },
+      );
     }
-    for (const cb of callbacks) {
-      try {
-        cb?.();
-      } catch (e) {
-        if (!failed) {
-          failed = true;
-          error = e;
-        }
-      }
+    if (syncBusy) {
+      throw syncReentrantError(operation);
     }
-    return { failed, error };
   };
 
   return {
     phase(): HostPhase {
       return currentPhase;
+    },
+
+    transitionTo(next: HostPhase): void {
+      if (!ALLOWED_TRANSITIONS[currentPhase].includes(next)) {
+        throw new ZeroError(
+          "INVALID_PHASE",
+          `Cannot transition host phase: "${currentPhase}" -> "${next}" is not allowed.`,
+          {
+            details: {
+              operation: `transitionTo("${next}")`,
+              phase: currentPhase,
+            },
+          },
+        );
+      }
+      const prev = currentPhase;
+      currentPhase = next;
+      options?.onPhaseChange?.(prev, next);
     },
 
     runObserver(fn: () => void): void {
@@ -286,215 +166,25 @@ export function createHostPhaseController(
       }
     },
 
-    async runBoot(handlers: BootHandlers): Promise<void> {
-      if (observerDepth > 0) {
-        throw observerReentrantError("boot()");
+    runPreflight<T = void>(
+      operation: string,
+      isAllowedPhase: (phase: HostPhase) => boolean,
+      validate?: () => T,
+    ): T {
+      assertCanEnter(operation, isAllowedPhase);
+      if (!validate) {
+        return undefined as T;
       }
-      if (currentPhase !== "created") {
-        throw new ZeroError(
-          "INVALID_PHASE",
-          `Cannot call boot() while host phase is "${currentPhase}".`,
-          { details: { operation: "boot()", phase: currentPhase } },
-        );
-      }
-      if (syncBusy) {
-        throw syncReentrantError("boot()");
-      }
-
-      let bootError: unknown;
-      let failed = false;
+      syncBusy = true;
       try {
-        transitionTo("booting");
-        await handlers.execute();
-      } catch (error) {
-        failed = true;
-        bootError = error;
-      }
-
-      if (failed) {
-        transitionTo("stopped");
-        handlers.onFailure?.(bootError);
-        throw bootError;
-      }
-
-      transitionTo("booted");
-      handlers.onSuccess?.();
-    },
-
-    async runStart<TValidatedOptions = void>(
-      handlers: StartHandlers<TValidatedOptions>,
-    ): Promise<void> {
-      if (observerDepth > 0) {
-        throw observerReentrantError("start()");
-      }
-      if (currentPhase !== "booted") {
-        throw new ZeroError(
-          "INVALID_PHASE",
-          `Cannot call start() while host phase is "${currentPhase}".`,
-          { details: { operation: "start()", phase: currentPhase } },
-        );
-      }
-      if (syncBusy) {
-        throw syncReentrantError("start()");
-      }
-
-      let validatedOptions!: TValidatedOptions;
-      if (handlers.validateOptions) {
-        syncBusy = true;
-        try {
-          validatedOptions = handlers.validateOptions();
-        } finally {
-          syncBusy = false;
-        }
-      }
-
-      const session: ActiveStartSession = {
-        interrupt: null,
-        shutdownInterrupted: false,
-        shutdownTeardown: null,
-        shutdownOnStopped: null,
-      };
-      activeStart = session;
-
-      const controls: StartExecutionControls = {
-        setInterrupt(fn: (() => void) | null): void {
-          session.interrupt = fn;
-        },
-        isShutdownInterrupted(): boolean {
-          return session.shutdownInterrupted;
-        },
-      };
-
-      let execResult: StartExecutionResult = { ok: true };
-      let execThrew = false;
-      let execThrowError: unknown;
-
-      try {
-        transitionTo("starting");
-        if (!session.shutdownInterrupted) {
-          execResult = await handlers.execute(validatedOptions, controls);
-        }
-      } catch (error) {
-        execThrew = true;
-        execThrowError = error;
+        return validate();
       } finally {
-        session.interrupt = null;
+        syncBusy = false;
       }
-
-      const canCommit =
-        !session.shutdownInterrupted && !execThrew && execResult.ok;
-      if (handlers.finalizeExecute) {
-        try {
-          const finalResult = handlers.finalizeExecute(canCommit);
-          if (canCommit && finalResult !== undefined && !finalResult.ok) {
-            execResult = finalResult;
-          }
-        } catch (error) {
-          if (canCommit) {
-            execThrew = true;
-            execThrowError = error;
-          }
-        }
-      }
-
-      // Path A: preempted by host.shutdown() during "starting" (single control flow).
-      if (session.shutdownInterrupted) {
-        const teardown = session.shutdownTeardown;
-        const shutdownOnStopped = session.shutdownOnStopped;
-        session.shutdownTeardown = null;
-        session.shutdownOnStopped = null;
-        activeStart = null;
-
-        const startAbortError = handlers.resolveShutdownAbortError();
-
-        let teardownFailed = false;
-        let teardownError: unknown;
-        try {
-          if (teardown) {
-            await teardown();
-          }
-        } catch (error) {
-          teardownFailed = true;
-          teardownError = error;
-        }
-
-        const { resolve, reject } = takeInFlightShutdown();
-        const final = finalizeStopped(teardownFailed, teardownError, [
-          handlers.onShutdownInterruptedStopped
-            ? () => handlers.onShutdownInterruptedStopped!(startAbortError)
-            : undefined,
-          shutdownOnStopped ?? undefined,
-        ]);
-
-        if (final.failed) {
-          reject?.(final.error);
-        } else {
-          resolve?.();
-        }
-        throw startAbortError;
-      }
-
-      activeStart = null;
-
-      // Path B: startup succeeded cleanly.
-      if (!execThrew && execResult.ok) {
-        transitionTo("running");
-        handlers.onSuccess?.();
-        return;
-      }
-
-      // Path C: startup failed or was aborted by options.signal without shutdown() preemption.
-      const primaryError = execThrew
-        ? execThrowError
-        : (execResult as { readonly ok: false; readonly primaryError: unknown })
-            .primaryError;
-
-      let finalStartError: unknown = primaryError;
-      let hasShutdownError = false;
-      let shutdownError: unknown;
-
-      try {
-        transitionTo("shutting_down");
-        const rollbackOutcome = await handlers.rollback(primaryError);
-        finalStartError = rollbackOutcome.startError;
-        hasShutdownError = rollbackOutcome.hasShutdownError;
-        shutdownError = rollbackOutcome.shutdownError;
-      } catch (error) {
-        finalStartError = error;
-        hasShutdownError = true;
-        shutdownError = error;
-      }
-
-      const { resolve, reject } = takeInFlightShutdown();
-      const final = finalizeStopped(hasShutdownError, shutdownError, [
-        handlers.onRollbackStopped
-          ? () => handlers.onRollbackStopped!(finalStartError)
-          : undefined,
-      ]);
-
-      if (resolve !== null) {
-        if (final.failed) {
-          reject?.(final.error);
-        } else {
-          resolve();
-        }
-      }
-
-      throw finalStartError;
     },
 
     runSyncMutation<T>(operation: string, fn: () => T): T {
-      assertNotObserver(operation);
-      if (currentPhase !== "booted" && currentPhase !== "running") {
-        throw new ZeroError(
-          "INVALID_PHASE",
-          `Cannot call ${operation} while host phase is "${currentPhase}".`,
-          { details: { operation, phase: currentPhase } },
-        );
-      }
-      if (syncBusy) {
-        throw syncReentrantError(operation);
-      }
+      assertCanEnter(operation, isSyncMutationPhase);
       // Acquire the guard before touching user-supplied descriptors or arrays so hostile getters
       // during preflight validation cannot mutate, start, or shut down the host.
       syncBusy = true;
@@ -525,121 +215,6 @@ export function createHostPhaseController(
       } finally {
         syncBusy = prevBusy;
       }
-    },
-
-    runShutdown<TValidatedOptions = void>(
-      handlers: ShutdownHandlers<TValidatedOptions>,
-    ): Promise<void> {
-      if (observerDepth > 0) {
-        return Promise.reject(observerReentrantError("shutdown()"));
-      }
-      if (currentPhase === "booting") {
-        return Promise.reject(
-          new ZeroError(
-            "INVALID_PHASE",
-            'Cannot call shutdown() while host phase is "booting".',
-            { details: { operation: "shutdown()", phase: "booting" } },
-          ),
-        );
-      }
-      if (syncBusy) {
-        return Promise.reject(syncReentrantError("shutdown()"));
-      }
-
-      let validatedOptions!: TValidatedOptions;
-      if (handlers.validateOptions) {
-        syncBusy = true;
-        try {
-          validatedOptions = handlers.validateOptions();
-        } catch (error) {
-          return Promise.reject(error);
-        } finally {
-          syncBusy = false;
-        }
-      }
-
-      if (currentPhase === "stopped") {
-        return Promise.resolve();
-      }
-      if (currentPhase === "created") {
-        try {
-          transitionTo("stopped");
-          handlers.onCreated?.();
-        } catch (error) {
-          return Promise.reject(error);
-        }
-        return Promise.resolve();
-      }
-      if (currentPhase === "shutting_down") {
-        if (!inFlightShutdown) {
-          // Lazily materialize a shared shutdown Promise only when a caller joins start() rollback,
-          // avoiding unhandled rejections on dirty rollback when nobody called shutdown().
-          const deferred = Promise.withResolvers<void>();
-          inFlightShutdown = deferred.promise;
-          resolveInFlightShutdown = deferred.resolve;
-          rejectInFlightShutdown = deferred.reject;
-        }
-        return inFlightShutdown;
-      }
-
-      const fromPhase = currentPhase;
-      const {
-        promise: shutdownPromise,
-        resolve: resolveShutdown,
-        reject: rejectShutdown,
-      } = Promise.withResolvers<void>();
-      // Establish `inFlightShutdown` before running observers or hooks so concurrent or nested
-      // shutdown calls observe the same in-flight Promise.
-      inFlightShutdown = shutdownPromise;
-
-      if (fromPhase === "starting") {
-        const session = activeStart!;
-        resolveInFlightShutdown = resolveShutdown;
-        rejectInFlightShutdown = rejectShutdown;
-        session.shutdownInterrupted = true;
-        session.shutdownTeardown = () =>
-          handlers.teardown("starting", validatedOptions);
-        session.shutdownOnStopped = handlers.onStopped ?? null;
-
-        try {
-          transitionTo("shutting_down");
-        } catch (error) {
-          session.shutdownTeardown = () => Promise.reject(error);
-        }
-
-        // Fire abort strictly outside the observer guard so abort listeners are never treated as observers.
-        const interrupt = session.interrupt;
-        session.interrupt = null;
-        try {
-          interrupt?.();
-        } catch {
-          // Never throw synchronously from shutdown(); runStart completes teardown cleanly.
-        }
-        return shutdownPromise;
-      }
-
-      void (async () => {
-        let teardownError: unknown;
-        let failed = false;
-        try {
-          transitionTo("shutting_down");
-          await handlers.teardown(fromPhase, validatedOptions);
-        } catch (error) {
-          failed = true;
-          teardownError = error;
-        }
-        inFlightShutdown = null;
-        const final = finalizeStopped(failed, teardownError, [
-          handlers.onStopped,
-        ]);
-        if (final.failed) {
-          rejectShutdown(final.error);
-        } else {
-          resolveShutdown();
-        }
-      })();
-
-      return shutdownPromise;
     },
   };
 }

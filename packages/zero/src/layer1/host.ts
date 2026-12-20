@@ -11,11 +11,9 @@ import {
   createDisposeError,
   type DisposeFailure,
   wrapRollbackError,
-  ZeroError,
 } from "./errors.ts";
 import {
   createHostEventEmitter,
-  type DynamicPluginSnapshot,
   type HostEventEmitter,
   type HostOptions,
   type HostSnapshot,
@@ -24,15 +22,14 @@ import {
 import { createHostPhaseController, type HostPhase } from "./phase.ts";
 import { createServiceRegistry } from "./registry.ts";
 import {
+  createStartCancellation,
+  type StartCancellation,
+} from "./start_cancellation.ts";
+import {
   createStaticRuntime,
   type StaticStartOutcome,
 } from "./static_runtime.ts";
-import {
-  addAbortListenerOnce,
-  readAbortSignalAborted,
-  tryReadAbortSignalReason,
-  validateSignalOptions,
-} from "./validate.ts";
+import { validateSignalOptions } from "./validate.ts";
 
 export type {
   BootDepSnapshot,
@@ -158,9 +155,23 @@ export interface Host {
   shutdown(options?: HostShutdownOptions): Promise<void>;
 }
 
-const EMPTY_DYNAMIC_PLUGINS: readonly DynamicPluginSnapshot[] = Object.freeze(
-  [],
-);
+interface ActiveStartSession {
+  readonly cancellation: StartCancellation;
+  shutdownStopSignal: AbortSignal | undefined;
+}
+
+type ShutdownSettlement =
+  | {
+      readonly deferred: PromiseWithResolvers<void>;
+      readonly ok: true;
+    }
+  | {
+      readonly deferred: PromiseWithResolvers<void>;
+      readonly ok: false;
+      readonly error: unknown;
+    };
+
+const EMPTY_SNAPSHOT_LIST: readonly never[] = Object.freeze([]);
 
 /**
  * Creates an isolated `@escyezi/zero` Layer 1 in-memory runtime `Host`.
@@ -187,7 +198,54 @@ export function createHost(options?: HostOptions): Host {
   // Keep this callback in `createHost` scope so `dynamicRuntime` never retains `boot(staticPlugins)` arguments.
   const isReservedStaticPluginId = (id: string): boolean =>
     staticRuntime.hasPluginId(id);
+
   let dynamicRuntime: DynamicRuntime | null = null;
+  let inFlightShutdown: PromiseWithResolvers<void> | null = null;
+  let activeStart: ActiveStartSession | null = null;
+
+  const ensureInFlightShutdown = (): PromiseWithResolvers<void> => {
+    inFlightShutdown ??= Promise.withResolvers<void>();
+    return inFlightShutdown;
+  };
+
+  const prepareShutdownSettlement = (
+    failures: readonly DisposeFailure[],
+    unexpectedError?: { readonly value: unknown },
+  ): ShutdownSettlement | null => {
+    // Resolve the rejection payload while still in `"shutting_down"` with `inFlightShutdown`
+    // intact, so hostile error `message` getters see the active Promise and end-event observers
+    // cannot mutate the formatted `DISPOSE_FAILED` summary.
+    const deferred = inFlightShutdown;
+    if (deferred === null) {
+      return null;
+    }
+    try {
+      if (unexpectedError !== undefined) {
+        return { deferred, ok: false, error: unexpectedError.value };
+      }
+      if (failures.length > 0) {
+        return {
+          deferred,
+          ok: false,
+          error: createDisposeError("shutdown()", failures),
+        };
+      }
+      return { deferred, ok: true };
+    } finally {
+      inFlightShutdown = null;
+    }
+  };
+
+  const settleShutdown = (settlement: ShutdownSettlement | null): void => {
+    if (settlement === null) {
+      return;
+    }
+    if (settlement.ok) {
+      settlement.deferred.resolve();
+    } else {
+      settlement.deferred.reject(settlement.error);
+    }
+  };
 
   const runTeardown = async (
     includeStop: boolean,
@@ -200,13 +258,10 @@ export function createHost(options?: HostOptions): Host {
     let staticFailures: readonly DisposeFailure[] = [];
 
     try {
-      if (includeStop) {
-        const runtimePhase = staticRuntime.phase();
-        if (runtimePhase === "running" || runtimePhase === "halting") {
-          // Create a fresh per-teardown AbortSignal when omitted so hooks cannot retain shared globals.
-          const effectiveSignal = stopSignal ?? new AbortController().signal;
-          stopFailures = await staticRuntime.stop(effectiveSignal, reason);
-        }
+      if (includeStop && staticRuntime.phase() === "running") {
+        // Create a fresh per-teardown AbortSignal when omitted so hooks cannot retain shared globals.
+        const effectiveSignal = stopSignal ?? new AbortController().signal;
+        stopFailures = await staticRuntime.stop(effectiveSignal, reason);
       }
     } finally {
       try {
@@ -220,253 +275,166 @@ export function createHost(options?: HostOptions): Host {
     return [...stopFailures, ...dynamicFailures, ...staticFailures];
   };
 
+  const executeShutdownTeardown = async (
+    fromPhase: "booted" | "starting" | "running",
+    stopSignal: AbortSignal | undefined,
+  ): Promise<readonly DisposeFailure[]> => {
+    const currentDynamic = dynamicRuntime!;
+    const includeStop = fromPhase !== "booted";
+    emit?.({
+      type: "shutdown:start",
+      fromPhase,
+      staticStopUnitCount: includeStop ? staticRuntime.stoppableUnitCount() : 0,
+      dynamicCount: currentDynamic.mountedCount(),
+      staticDisposeUnitCount: staticRuntime.disposableUnitCount(),
+    });
+    return runTeardown(includeStop, "shutdown", stopSignal);
+  };
+
   return {
     phase(): HostPhase {
       return phase.phase();
     },
 
     inspect(): HostSnapshot {
+      const currentPhase = phase.phase();
+      // Synchronous boot can freeze the registry before the host commits "booted".
+      const booting = currentPhase === "booting";
       return Object.freeze({
-        phase: phase.phase(),
-        staticPlugins: staticRuntime.pluginIds(),
-        services: registry.listServices(),
-        dynamicPlugins: dynamicRuntime
-          ? dynamicRuntime.pluginSnapshots()
-          : EMPTY_DYNAMIC_PLUGINS,
+        phase: currentPhase,
+        staticPlugins: booting
+          ? EMPTY_SNAPSHOT_LIST
+          : staticRuntime.pluginIds(),
+        services: booting ? EMPTY_SNAPSHOT_LIST : registry.listServices(),
+        dynamicPlugins:
+          dynamicRuntime?.pluginSnapshots() ?? EMPTY_SNAPSHOT_LIST,
       });
     },
 
-    boot(staticPlugins: readonly StaticPluginDefinition[]): Promise<void> {
-      return phase.runBoot({
-        execute: async () => {
-          let input: unknown = staticPlugins;
-          let pluginCount = 0;
-          let snapshotError: unknown;
-          let hasSnapshotError = false;
-          if (Array.isArray(staticPlugins)) {
-            try {
-              const copy = [...staticPlugins];
-              input = copy;
-              pluginCount = copy.length;
-            } catch (error) {
-              hasSnapshotError = true;
-              snapshotError = error;
-            }
-          }
-          emit?.({
-            type: "boot:start",
-            pluginCount,
-          });
-          if (hasSnapshotError) {
-            void staticRuntime.dispose();
-            throw snapshotError;
-          }
-          await staticRuntime.boot(input as readonly StaticPluginDefinition[]);
-          dynamicRuntime = createDynamicRuntime(
-            registry,
-            isReservedStaticPluginId,
-            emit,
-          );
-        },
-        onSuccess: () => {
-          emit?.({ type: "boot:end", ok: true });
-        },
-        onFailure: (error) => {
-          emit?.({ type: "boot:end", ok: false, error });
-        },
-      });
-    },
-
-    start(startOptions?: HostStartOptions): Promise<void> {
-      let userSignal: AbortSignal | undefined;
-      let startAbortController: AbortController | null = null;
-      let detachUserAbort: (() => void) | null = null;
-      let shutdownAbortError: ZeroError<"START_ABORTED"> | null = null;
-      let shutdownAbortResult: ZeroError<"START_ABORTED"> | undefined;
-      let lastHookThrew = false;
-      let lastHookError: unknown;
-
-      const isUserSignalAborted = (): boolean =>
-        userSignal !== undefined && readAbortSignalAborted(userSignal);
-
-      const buildShutdownAbortError = (
-        hookThrew: boolean,
-        hookError: unknown,
-      ): ZeroError<"START_ABORTED"> => {
-        const base =
-          shutdownAbortError ??
-          new ZeroError(
-            "START_ABORTED",
-            "Host start() was aborted by shutdown().",
-            { details: { reason: "shutdown" } },
-          );
-        if (hookThrew && !Object.is(hookError, base)) {
-          return new ZeroError(
-            "START_ABORTED",
-            "Host start() was aborted by shutdown().",
-            {
-              cause: hookError,
-              details: { reason: "shutdown" },
-            },
-          );
-        }
-        return base;
-      };
-
-      const buildSignalAbortError = (
-        hookThrew: boolean,
-        hookError: unknown,
-      ): ZeroError<"START_ABORTED"> => {
-        const reasonResult = userSignal
-          ? tryReadAbortSignalReason(userSignal)
-          : { ok: false as const };
-        const hasCause = hookThrew || reasonResult.ok;
-        const cause =
-          hookThrew &&
-          (!reasonResult.ok || !Object.is(hookError, reasonResult.reason))
-            ? hookError
-            : reasonResult.ok
-              ? reasonResult.reason
-              : undefined;
-        return new ZeroError(
-          "START_ABORTED",
-          "Host start() was aborted by signal.",
-          hasCause
-            ? { cause, details: { reason: "signal" } }
-            : { details: { reason: "signal" } },
+    async boot(
+      staticPlugins: readonly StaticPluginDefinition[],
+    ): Promise<void> {
+      phase.runPreflight("boot()", (p) => p === "created");
+      phase.transitionTo("booting");
+      try {
+        await staticRuntime.boot(staticPlugins);
+        dynamicRuntime = createDynamicRuntime(
+          registry,
+          isReservedStaticPluginId,
+          emit,
         );
+      } catch (error) {
+        phase.transitionTo("stopped");
+        emit?.({ type: "boot:end", ok: false, error });
+        throw error;
+      }
+
+      phase.transitionTo("booted");
+      emit?.({ type: "boot:end", ok: true });
+    },
+
+    async start(startOptions?: HostStartOptions): Promise<void> {
+      const validatedSignal = phase.runPreflight(
+        "start()",
+        (p) => p === "booted",
+        () => validateSignalOptions(startOptions, "host.start(options)"),
+      );
+
+      const cancellation = createStartCancellation(validatedSignal);
+      const session: ActiveStartSession = {
+        cancellation,
+        shutdownStopSignal: undefined,
       };
+      activeStart = session;
 
-      const cleanupStartHandles = (): void => {
-        detachUserAbort?.();
-        detachUserAbort = null;
-        startAbortController = null;
-        userSignal = undefined;
-      };
+      let outcome: StaticStartOutcome = { ok: true };
 
-      return phase.runStart<AbortSignal | undefined>({
-        validateOptions: () =>
-          validateSignalOptions(startOptions, "host.start(options)"),
-        execute: async (validatedSignal, controls) => {
-          startAbortController = new AbortController();
-          if (validatedSignal !== undefined) {
-            userSignal = validatedSignal;
-            if (readAbortSignalAborted(validatedSignal)) {
-              const reasonResult = tryReadAbortSignalReason(validatedSignal);
-              startAbortController.abort(
-                reasonResult.ok ? reasonResult.reason : undefined,
-              );
-            } else {
-              const controller = startAbortController;
-              const sig = validatedSignal;
-              detachUserAbort = addAbortListenerOnce(sig, () => {
-                const reasonResult = tryReadAbortSignalReason(sig);
-                controller.abort(
-                  reasonResult.ok ? reasonResult.reason : undefined,
-                );
-              });
-            }
-          }
+      try {
+        phase.transitionTo("starting");
+        outcome = await staticRuntime.start({
+          signal: cancellation.signal,
+          isAborted: () => cancellation.isAborted(),
+          resolveError: (hookThrew, hookError) =>
+            cancellation.resolveUnitError(hookThrew, hookError),
+        });
+      } catch (error) {
+        outcome = { ok: false, error };
+      }
 
-          controls.setInterrupt(() => {
-            shutdownAbortError = new ZeroError(
-              "START_ABORTED",
-              "Host start() was aborted by shutdown().",
-              { details: { reason: "shutdown" } },
-            );
-            startAbortController?.abort(shutdownAbortError);
-          });
+      // Clear the active session and perform the final external-signal check + bridge release
+      // in the exact same synchronous turn as selecting shutdown preemption, commit, or rollback.
+      activeStart = null;
+      const canCommit = !cancellation.isShutdownInterrupted() && outcome.ok;
+      const lateSignalAbortError = cancellation.finalizeBeforeCommit(canCommit);
 
-          const outcome: StaticStartOutcome = await staticRuntime.start({
-            signal: startAbortController.signal,
-            isAborted: () =>
-              controls.isShutdownInterrupted() || isUserSignalAborted(),
-            resolveError: (hookThrew, hookError) => {
-              if (controls.isShutdownInterrupted()) {
-                shutdownAbortResult = buildShutdownAbortError(
-                  hookThrew,
-                  hookError,
-                );
-                return shutdownAbortResult;
-              }
-              if (isUserSignalAborted()) {
-                return buildSignalAbortError(hookThrew, hookError);
-              }
-              return hookError;
-            },
-          });
-
-          if (!outcome.ok) {
-            lastHookThrew = outcome.hookThrew;
-            lastHookError = outcome.hookError;
-            // Detach userSignal bridge immediately once startup failed so a late
-            // timeout during rollback never reclassifies a real startup error.
-            cleanupStartHandles();
-            return { ok: false, primaryError: outcome.error };
-          }
-
-          // Defer the final external-signal check and bridge release to `finalizeExecute`
-          // so they happen in the exact same synchronous turn as transitioning to "running".
-          return { ok: true };
-        },
-        finalizeExecute: (canCommit) => {
-          try {
-            if (canCommit && isUserSignalAborted()) {
-              return {
-                ok: false,
-                primaryError: buildSignalAbortError(false, undefined),
-              };
-            }
-            return undefined;
-          } finally {
-            cleanupStartHandles();
-          }
-        },
-        onSuccess: () => {
-          emit?.({ type: "start:end", ok: true });
-        },
-        rollback: async (primaryError) => {
-          const currentDynamic = dynamicRuntime!;
-          emit?.({
-            type: "start:rollback:start",
-            primaryError,
-            staticStopUnitCount: staticRuntime.stoppableUnitCount(),
-            dynamicCount: currentDynamic.mountedCount(),
-            staticDisposeUnitCount: staticRuntime.disposableUnitCount(),
-          });
-          // Rollback always passes a fresh non-aborted AbortSignal to onStop, never an aborted start signal.
-          const failures = await runTeardown(true, "rollback", undefined);
-          emit?.({
-            type: "start:rollback:end",
-            failures,
-          });
-          const finalStartError = wrapRollbackError(
-            "start()",
-            primaryError,
-            failures,
+      // Path A: preempted by host.shutdown() during "starting" (single control flow).
+      if (cancellation.isShutdownInterrupted()) {
+        const startAbortError = cancellation.resolveShutdownAbortError();
+        let failures: readonly DisposeFailure[] = [];
+        let unexpectedError: { readonly value: unknown } | undefined;
+        try {
+          failures = await executeShutdownTeardown(
+            "starting",
+            session.shutdownStopSignal,
           );
-          if (failures.length > 0) {
-            return {
-              startError: finalStartError,
-              hasShutdownError: true,
-              shutdownError: createDisposeError("shutdown()", failures),
-            };
-          }
-          return {
-            startError: finalStartError,
-            hasShutdownError: false,
-          };
-        },
-        onRollbackStopped: (finalStartError) => {
-          emit?.({ type: "start:end", ok: false, error: finalStartError });
-        },
-        resolveShutdownAbortError: () =>
-          shutdownAbortResult ??
-          buildShutdownAbortError(lastHookThrew, lastHookError),
-        onShutdownInterruptedStopped: (startAbortError) => {
-          emit?.({ type: "start:end", ok: false, error: startAbortError });
-        },
-      });
+        } catch (error) {
+          unexpectedError = { value: error };
+        }
+        const shutdownSettlement = prepareShutdownSettlement(
+          failures,
+          unexpectedError,
+        );
+        phase.transitionTo("stopped");
+        emit?.({ type: "start:end", ok: false, error: startAbortError });
+        emit?.({ type: "shutdown:end", failures });
+        settleShutdown(shutdownSettlement);
+        throw startAbortError;
+      }
+
+      // Path B: startup succeeded cleanly.
+      if (canCommit && lateSignalAbortError === undefined) {
+        phase.transitionTo("running");
+        emit?.({ type: "start:end", ok: true });
+        return;
+      }
+
+      // Path C: startup failed or was aborted by options.signal without shutdown() preemption.
+      const primaryError = !outcome.ok ? outcome.error : lateSignalAbortError;
+
+      phase.transitionTo("shutting_down");
+      let failures: readonly DisposeFailure[] = [];
+      let unexpectedError: { readonly value: unknown } | undefined;
+      let finalStartError: unknown = primaryError;
+      try {
+        const currentDynamic = dynamicRuntime!;
+        emit?.({
+          type: "start:rollback:start",
+          primaryError,
+          staticStopUnitCount: staticRuntime.stoppableUnitCount(),
+          dynamicCount: currentDynamic.mountedCount(),
+          staticDisposeUnitCount: staticRuntime.disposableUnitCount(),
+        });
+        // Rollback always passes a fresh non-aborted AbortSignal to onStop, never an aborted start signal.
+        failures = await runTeardown(true, "rollback", undefined);
+        emit?.({
+          type: "start:rollback:end",
+          failures,
+        });
+        finalStartError = wrapRollbackError("start()", primaryError, failures);
+      } catch (error) {
+        unexpectedError = { value: error };
+        finalStartError = error;
+      }
+
+      // Lazily joined shutdown() only exists if a caller invoked shutdown() during rollback.
+      const joinedShutdown = prepareShutdownSettlement(
+        failures,
+        unexpectedError,
+      );
+      phase.transitionTo("stopped");
+      emit?.({ type: "start:end", ok: false, error: finalStartError });
+      settleShutdown(joinedShutdown);
+      throw finalStartError;
     },
 
     mount(plugin: DynamicPluginDefinition): void {
@@ -506,52 +474,78 @@ export function createHost(options?: HostOptions): Host {
     },
 
     shutdown(shutdownOptions?: HostShutdownOptions): Promise<void> {
-      let shutdownFailures: readonly DisposeFailure[] = [];
-      return phase.runShutdown<AbortSignal | undefined>({
-        validateOptions: () =>
-          validateSignalOptions(shutdownOptions, "host.shutdown(options)"),
-        onCreated: () => {
-          emit?.({
-            type: "shutdown:start",
-            fromPhase: "created",
-            staticStopUnitCount: 0,
-            dynamicCount: 0,
-            staticDisposeUnitCount: 0,
-          });
-          void staticRuntime.dispose();
-          emit?.({
-            type: "shutdown:end",
-            failures: [],
-          });
-        },
-        teardown: async (fromPhase, stopSignal) => {
-          const currentDynamic = dynamicRuntime!;
-          const includeStop = fromPhase !== "booted";
-          emit?.({
-            type: "shutdown:start",
-            fromPhase,
-            staticStopUnitCount: includeStop
-              ? staticRuntime.stoppableUnitCount()
-              : 0,
-            dynamicCount: currentDynamic.mountedCount(),
-            staticDisposeUnitCount: staticRuntime.disposableUnitCount(),
-          });
-          shutdownFailures = await runTeardown(
-            includeStop,
-            "shutdown",
-            stopSignal,
-          );
-          if (shutdownFailures.length > 0) {
-            throw createDisposeError("shutdown()", shutdownFailures);
-          }
-        },
-        onStopped: () => {
-          emit?.({
-            type: "shutdown:end",
-            failures: shutdownFailures,
-          });
-        },
-      });
+      let stopSignal: AbortSignal | undefined;
+      try {
+        stopSignal = phase.runPreflight(
+          "shutdown()",
+          (p) => p !== "booting",
+          () =>
+            validateSignalOptions(shutdownOptions, "host.shutdown(options)"),
+        );
+      } catch (error) {
+        return Promise.reject(error);
+      }
+
+      const current = phase.phase();
+      if (current === "stopped") {
+        return Promise.resolve();
+      }
+      if (current === "created") {
+        phase.transitionTo("stopped");
+        emit?.({
+          type: "shutdown:start",
+          fromPhase: "created",
+          staticStopUnitCount: 0,
+          dynamicCount: 0,
+          staticDisposeUnitCount: 0,
+        });
+        void staticRuntime.dispose();
+        emit?.({
+          type: "shutdown:end",
+          failures: [],
+        });
+        return Promise.resolve();
+      }
+      if (current === "shutting_down") {
+        // Reuse the active shutdown Promise, or lazily materialize one when joining start() rollback.
+        return ensureInFlightShutdown().promise;
+      }
+
+      // Establish the shared Promise before running observers, abort listeners, or hooks.
+      const deferred = ensureInFlightShutdown();
+      if (current === "starting") {
+        const session = activeStart!;
+        session.shutdownStopSignal = stopSignal;
+        phase.transitionTo("shutting_down");
+        // Fire abort strictly outside the observer guard so abort listeners are never treated as observers.
+        session.cancellation.interruptByShutdown();
+        return deferred.promise;
+      }
+
+      // `runPreflight` already rejected `"booting"`, so only `"booted"` and `"running"` reach here.
+      const fromPhase = current === "running" ? "running" : "booted";
+      phase.transitionTo("shutting_down");
+      void (async () => {
+        let failures: readonly DisposeFailure[] = [];
+        let unexpectedError: { readonly value: unknown } | undefined;
+        try {
+          failures = await executeShutdownTeardown(fromPhase, stopSignal);
+        } catch (error) {
+          unexpectedError = { value: error };
+        }
+        const shutdownSettlement = prepareShutdownSettlement(
+          failures,
+          unexpectedError,
+        );
+        phase.transitionTo("stopped");
+        emit?.({
+          type: "shutdown:end",
+          failures,
+        });
+        settleShutdown(shutdownSettlement);
+      })();
+
+      return deferred.promise;
     },
   };
 }

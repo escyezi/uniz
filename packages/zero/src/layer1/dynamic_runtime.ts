@@ -209,7 +209,8 @@ export function createDynamicRuntime(
       });
       try {
         try {
-          const result: unknown = vp.fn(scope.ctx);
+          const mount = vp.fn;
+          const result: unknown = mount(scope.ctx);
           assertNotThenable(result, `Dynamic plugin "${vp.id}" mount()`, {
             pluginId: vp.id,
           });

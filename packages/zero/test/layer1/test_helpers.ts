@@ -1,5 +1,6 @@
 import { expect } from "bun:test";
 import { ZeroError, type ZeroErrorCode } from "../../src/layer1/errors.ts";
+import type { HostEvent } from "../../src/layer1/observer.ts";
 
 export function expectZeroError<C extends ZeroErrorCode>(
   fn: () => unknown,
@@ -61,4 +62,34 @@ export function createDeferred<T = void>(): {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+export async function withUnhandledRejectionGuard(
+  fn: () => Promise<void>,
+): Promise<void> {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown): void => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    await fn();
+    for (let i = 0; i < 6; i++) {
+      await Promise.resolve();
+    }
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+}
+
+export function expectFailedEventError(
+  events: readonly HostEvent[],
+  type: "static:start:end" | "start:end",
+  expected: unknown,
+): void {
+  const ev = events.find((e) => e.type === type);
+  expect(ev?.type).toBe(type);
+  expect(ev && "ok" in ev ? ev.ok : undefined).toBe(false);
+  expect(ev && "error" in ev ? ev.error : undefined).toBe(expected);
 }

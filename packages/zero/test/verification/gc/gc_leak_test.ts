@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   type BootContext,
+  type BootRegisterContext,
   createHost,
   defineDynamicPlugin,
   defineService,
@@ -384,6 +385,71 @@ async function exerciseBootedSkipStartShutdown(
   return refs;
 }
 
+async function exerciseFailedRegisterWithRetainedBootContext(
+  host: Host,
+  registerBoom: Error,
+): Promise<{
+  readonly refs: readonly TrackedRef[];
+  readonly retainedBootCtx: BootRegisterContext;
+}> {
+  const refs: TrackedRef[] = [];
+  const svc = defineService<string>("gc:failed-register-svc");
+  const factoryPayload = new Uint8Array(MIB);
+  const taskPayload = new Uint8Array(MIB);
+  const create = (): string => {
+    void factoryPayload.byteLength;
+    return "val";
+  };
+  const execute = (): void => {
+    void taskPayload.byteLength;
+  };
+  let retainedBootCtx!: BootRegisterContext;
+
+  const first = defineStaticPlugin("gc:reg-first", (boot) => {
+    retainedBootCtx = boot;
+    boot.provide(svc, { create });
+    boot.run("task", { execute });
+  });
+  const second = defineStaticPlugin("gc:reg-second", () => {
+    throw registerBoom;
+  });
+
+  refs.push(
+    track("failed-reg service token", svc),
+    track("failed-reg create closure", create),
+    track("failed-reg factory payload", factoryPayload),
+    track("failed-reg execute closure", execute),
+    track("failed-reg task payload", taskPayload),
+  );
+
+  await expect(host.boot([first, second])).rejects.toBe(registerBoom);
+  return { refs, retainedBootCtx };
+}
+
+function mountAndUnmountWithRetainedMountContext(host: Host): {
+  readonly refs: readonly TrackedRef[];
+  readonly retainedMountCtx: MountContext;
+} {
+  const refs: TrackedRef[] = [];
+  const ownPayload = new Uint8Array(MIB);
+  const ownHook = (): void => {
+    void ownPayload.byteLength;
+  };
+  let retainedMountCtx!: MountContext;
+  const plugin = defineDynamicPlugin("gc:retained-own-mount", (ctx) => {
+    retainedMountCtx = ctx;
+    ctx.onDispose(ownHook);
+  });
+  refs.push(
+    track("retained-mount own plugin", plugin),
+    track("retained-mount own dispose hook", ownHook),
+    track("retained-mount own payload", ownPayload),
+  );
+  host.mount(plugin);
+  expect(host.unmount(plugin)).toBe(true);
+  return { refs, retainedMountCtx };
+}
+
 describe("layer1 GC strong-reference release", () => {
   test("reclaims references across three lifecycle stages (booted -> running -> stopped) even with retained revoked BootContext", async () => {
     for (const observed of [false, true]) {
@@ -553,5 +619,42 @@ describe("layer1 GC strong-reference release", () => {
     expect(retainedContext.id).toBe("gc:retained-context");
     expect(host.mountedPlugins()).toEqual([]);
     await host.shutdown();
+  });
+
+  test("retained revoked BootRegisterContext (failed register) and MountContext (unmounted) do not pin own closures", async () => {
+    const retainedControl = { retained: true };
+
+    // 1. Failed register() leaves a retained revoked BootRegisterContext: earlier factories/tokens must still be GC'd.
+    const host1 = createHost();
+    const registerBoom = new Error("register failed");
+    const { refs: bootRegRefs, retainedBootCtx } =
+      await exerciseFailedRegisterWithRetainedBootContext(host1, registerBoom);
+    expect(host1.phase()).toBe("stopped");
+    expectZeroError(
+      () =>
+        retainedBootCtx.provide(defineService("x"), {
+          create: () => 1,
+        }),
+      "CONTEXT_REVOKED",
+    );
+    expectZeroError(
+      () => retainedBootCtx.run("x", { execute: () => {} }),
+      "CONTEXT_REVOKED",
+    );
+    await expectCollected(bootRegRefs, retainedControl);
+    expect(retainedBootCtx.id).toBe("gc:reg-first");
+
+    // 2. Unmounted dynamic plugin whose MountContext was retained: its own onDispose hook & payload must be GC'd.
+    const host2 = createHost();
+    await host2.boot([]);
+    const { refs: mountOwnRefs, retainedMountCtx } =
+      mountAndUnmountWithRetainedMountContext(host2);
+    expectZeroError(
+      () => retainedMountCtx.onDispose(() => {}),
+      "CONTEXT_REVOKED",
+    );
+    await expectCollected(mountOwnRefs, retainedControl);
+    expect(retainedMountCtx.id).toBe("gc:retained-own-mount");
+    await host2.shutdown();
   });
 });

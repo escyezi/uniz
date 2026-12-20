@@ -5,14 +5,12 @@ import {
 } from "../../src/layer0/plugin.ts";
 import { defineService } from "../../src/layer0/service.ts";
 import {
-  addAbortListenerOnce,
   assertArray,
   assertHookFunction,
   assertNotThenable,
   assertValidId,
   getThenMethod,
   readAbortSignalAborted,
-  tryReadAbortSignalReason,
   validateDynamicPlugin,
   validateService,
   validateSignalOptions,
@@ -344,7 +342,7 @@ describe("layer1 validate", () => {
     }
   });
 
-  test("validateSignalOptions validates options once, rejects forged AbortSignal prototypes, and bridges abort safely", () => {
+  test("validateSignalOptions validates options once and rejects forged AbortSignal prototypes", () => {
     expect(validateSignalOptions(undefined, "host.start(options)")).toBe(
       undefined,
     );
@@ -417,33 +415,16 @@ describe("layer1 validate", () => {
       ),
     ).toThrow(getterBoom);
 
-    // Intrinsic AbortSignal helpers work and detach cleanly.
+    // Intrinsic AbortSignal aborted getter reads true slot even when shadowed on the instance.
     const ac2 = new AbortController();
     expect(readAbortSignalAborted(ac2.signal)).toBe(false);
-    let fires = 0;
-    const detach = addAbortListenerOnce(ac2.signal, () => {
-      fires += 1;
-    });
-    detach();
-    detach(); // idempotent
     ac2.abort("custom-reason");
-    expect(fires).toBe(0);
     expect(readAbortSignalAborted(ac2.signal)).toBe(true);
-    expect(tryReadAbortSignalReason(ac2.signal)).toEqual({
-      ok: true,
-      reason: "custom-reason",
-    });
 
-    // Real AbortSignal with shadowed own aborted/reason properties still reads intrinsic slots.
     const ac3 = new AbortController();
     Object.defineProperty(ac3.signal, "aborted", {
       get() {
         throw new Error("evil aborted");
-      },
-    });
-    Object.defineProperty(ac3.signal, "reason", {
-      get() {
-        throw new Error("evil reason");
       },
     });
     expect(validateSignalOptions({ signal: ac3.signal }, "ctx")).toBe(
@@ -451,28 +432,6 @@ describe("layer1 validate", () => {
     );
     ac3.abort("true-reason");
     expect(readAbortSignalAborted(ac3.signal)).toBe(true);
-    expect(tryReadAbortSignalReason(ac3.signal)).toEqual({
-      ok: true,
-      reason: "true-reason",
-    });
-
-    // addAbortListenerOnce ignores synthetic abort events and still fires on real abort
-    // even when an existing listener stops immediate propagation.
-    const ac4 = new AbortController();
-    ac4.signal.addEventListener("abort", (event) => {
-      event.stopImmediatePropagation();
-    });
-    let fires4 = 0;
-    const detach4 = addAbortListenerOnce(ac4.signal, () => {
-      fires4 += 1;
-    });
-    ac4.signal.dispatchEvent(new Event("abort"));
-    expect(fires4).toBe(0);
-    ac4.abort("real-abort");
-    expect(fires4).toBe(1);
-    ac4.signal.dispatchEvent(new Event("abort"));
-    expect(fires4).toBe(1);
-    detach4();
   });
 
   test("getThenMethod reads .then once and propagates throwing getters", () => {

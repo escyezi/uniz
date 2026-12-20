@@ -639,7 +639,13 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
         proxyEvents.push(event);
       },
     });
-    await expect(proxyHost.boot(hostileProxy)).rejects.toBe(proxyErr);
+    const proxyBootP = proxyHost.boot(hostileProxy);
+    expect(proxyHost.phase()).toBe("booting");
+    expect(proxyEvents).toEqual([
+      { type: "phase:change", from: "created", to: "booting" },
+      { type: "boot:start", pluginCount: 0 },
+    ]);
+    await expect(proxyBootP).rejects.toBe(proxyErr);
     expect(proxyHost.phase()).toBe("stopped");
     expect(proxyEvents).toEqual([
       { type: "phase:change", from: "created", to: "booting" },

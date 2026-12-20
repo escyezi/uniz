@@ -26,6 +26,40 @@ function assertDeeplyFrozenAndJsonSafe(snapshot: HostSnapshot): void {
 }
 
 describe("layer1 host.inspect()", () => {
+  test("publishes synchronous boot results only when the host enters booted", async () => {
+    const service = defineService<number>("value");
+    let atCommit: HostSnapshot | undefined;
+    const host = createHost({
+      onEvent(event) {
+        if (event.type === "phase:change" && event.to === "booted") {
+          atCommit = host.inspect();
+        }
+      },
+    });
+    const pending = host.boot([
+      defineStaticPlugin("core", (boot) => {
+        boot.provide(service, { create: () => 1 });
+      }),
+    ]);
+    const beforeCommit = host.inspect();
+    await pending;
+    expect(beforeCommit).toEqual({
+      phase: "booting",
+      staticPlugins: [],
+      services: [],
+      dynamicPlugins: [],
+    });
+    assertDeeplyFrozenAndJsonSafe(beforeCommit);
+    expect(atCommit).toEqual({
+      phase: "booted",
+      staticPlugins: ["core"],
+      services: [{ serviceId: "value", pluginId: "core" }],
+      dynamicPlugins: [],
+    });
+    expect(atCommit).toEqual(host.inspect());
+    await host.shutdown();
+  });
+
   test("projects atomic committed runtime state across all 7 phases without leaking references or values", async () => {
     const configSvc = defineService<{ readonly secret: string }>("core:config");
     const privatePoolSvc = defineService<{ readonly secretPool: true }>(

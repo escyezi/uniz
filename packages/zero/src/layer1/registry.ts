@@ -1,5 +1,5 @@
 import type { AnyServiceDefinition } from "../layer0/index.ts";
-import { ZeroError } from "./errors.ts";
+import { createDuplicateServiceError, ZeroError } from "./errors.ts";
 import type { ServiceSnapshot } from "./observer.ts";
 import { type DepSnapshot, validateService } from "./validate.ts";
 
@@ -116,33 +116,23 @@ export function createServiceRegistry(): ServiceRegistry {
       }
       const existingRef = byRef.get(entry.service);
       if (existingRef !== undefined) {
-        throw new ZeroError(
-          "DUPLICATE_SERVICE",
-          `Service "${entry.serviceId}" is already bound by plugin "${existingRef.pluginId}".`,
-          {
-            details: {
-              serviceId: entry.serviceId,
-              pluginId: entry.pluginId,
-              existingPluginId: existingRef.pluginId,
-              sameReference: true,
-            },
-          },
-        );
+        throw createDuplicateServiceError({
+          serviceId: entry.serviceId,
+          pluginId: entry.pluginId,
+          existingPluginId: existingRef.pluginId,
+          sameReference: true,
+          verb: "bound",
+        });
       }
       const existingId = byId.get(entry.serviceId);
       if (existingId !== undefined) {
-        throw new ZeroError(
-          "DUPLICATE_SERVICE",
-          `Service id "${entry.serviceId}" is already bound by plugin "${existingId.pluginId}" (different ServiceDefinition reference).`,
-          {
-            details: {
-              serviceId: entry.serviceId,
-              pluginId: entry.pluginId,
-              existingPluginId: existingId.pluginId,
-              sameReference: false,
-            },
-          },
-        );
+        throw createDuplicateServiceError({
+          serviceId: entry.serviceId,
+          pluginId: entry.pluginId,
+          existingPluginId: existingId.pluginId,
+          sameReference: false,
+          verb: "bound",
+        });
       }
 
       const binding: ServiceBinding = {

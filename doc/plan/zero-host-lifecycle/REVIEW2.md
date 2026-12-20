@@ -2,7 +2,7 @@
 
 - 日期为 2026-12-20（2026-12-21 完成修复与验收同步）。
 - 审查基线为 `feature-zero-layer2` 上的 `6bef533` 加当前暂存、未暂存和未跟踪改动。
-- 独立验收确认 `R2-01`、`R2-03` 通过。`R2-02` 的原生信号路径通过，缺少 `AbortSignal.any` 时的降级路径仍有一项待收口。
+- 独立验收确认 `R2-01`、`R2-02`、`R2-03` 全部通过。目标运行环境已确认为最新 Bun（与 `Promise.withResolvers` 一致，要求原生 `AbortSignal.any`），已移除无 `AbortSignal.any` 的旧运行时降级分支，`R2-02` 正式收口。
 - 对应设计计划和前序审查记录见 [PLAN.md](./PLAN.md) 与 [REVIEW.md](./REVIEW.md)。
 
 ---
@@ -36,7 +36,7 @@
 | 编号 | 级别 | 类别 | 位置 | 摘要 | 状态 |
 | --- | --- | --- | --- | --- | --- |
 | **R2-01** | **Medium（P2）** | 状态转换 | [host.ts#L415-L427](../../../packages/zero/src/layer1/host.ts#L415-L427) · [phase.ts#L410-L416](../../../packages/zero/src/layer1/phase.ts#L410-L416) | 最后一次取消检查与切换到 `running` 之间仍有微任务窗口 | 已完成 |
-| **R2-02** | **Medium（P2）** | 信号传递 | [host.ts#L362-L368](../../../packages/zero/src/layer1/host.ts#L362-L368) · [validate.ts#L262-L292](../../../packages/zero/src/layer1/validate.ts#L262-L292) | 事件传播中断会漏掉真实取消，手动派发的事件会误触发取消 | 原生路径通过，降级路径待收口 |
+| **R2-02** | **Medium（P2）** | 信号传递 | [host.ts#L362-L368](../../../packages/zero/src/layer1/host.ts#L362-L368) · [validate.ts#L257-L285](../../../packages/zero/src/layer1/validate.ts#L257-L285) | 事件传播中断会漏掉真实取消，手动派发的事件会误触发取消 | 已完成 |
 | **R2-03** | **Low（P3）** | 钩子执行 | [static_runtime.ts#L520-L536](../../../packages/zero/src/layer1/static_runtime.ts#L520-L536) | `static:start:start` 的观察回调同步取消后，首个 `onStart` 仍执行 | 已完成 |
 
 ---
@@ -157,7 +157,7 @@ await host.shutdown();
 
 **修复结果**
 
-在 `validate.ts` 的 `addAbortListenerOnce()` 中优先通过 `AbortSignal.any([signal])` 创建隔离的内部派生信号订阅真实中止（不经过外部 `signal` 的公开事件传播链，不受 `stopImmediatePropagation()` 与伪造 `dispatchEvent(new Event("abort"))` 影响），在缺少 `AbortSignal.any` 的旧运行时降级为带 `readAbortSignalAborted(signal)` 校验的非 `once` 监听；`host.ts` 移除冗余的 `signalAbortedDuringStart` 影子标志，直接以 `readAbortSignalAborted(userSignal)` 作为唯一取消依据。已于 `host_start_test.ts` 与 `validate_test.ts` 补齐回归用例，同步更新 [PLAN.md §3.3](./PLAN.md#L279)。
+在 `validate.ts` 的 `addAbortListenerOnce()` 中通过 `AbortSignal.any([signal])` 创建隔离的内部派生信号订阅真实中止（不经过外部 `signal` 的公开事件传播链，不受 `stopImmediatePropagation()` 与伪造 `dispatchEvent(new Event("abort"))` 影响）；`host.ts` 移除冗余的 `signalAbortedDuringStart` 影子标志，直接以 `readAbortSignalAborted(userSignal)` 作为唯一取消依据。经评审确认目标运行环境为最新 Bun（已无条件使用 `Promise.withResolvers`），不再维护缺少 `AbortSignal.any` 的旧运行时降级分支，已从 `validate.ts` 移除该降级路径及冗余守卫。已于 `host_start_test.ts` 与 `validate_test.ts` 补齐回归用例，同步更新 [PLAN.md §3.3](./PLAN.md#L280) 与 [layer1/README.md](../../../packages/zero/src/layer1/README.md#L270)。
 
 ### R2-03 · 观察回调取消后仍执行首个 `onStart`
 
@@ -198,7 +198,7 @@ console.log(await startResult(host.start({ signal: controller.signal })), hookRa
 
 - [x] **R2-01** 补齐外部取消发生在最终阶段切换前的回归用例，修复阶段切换与信号解绑的时序。
 - [x] **R2-02** 补齐原生信号路径的回归用例，验证事件传播中断与手动派发事件。
-- [ ] **R2-02** 明确降级路径的取消语义，并按该语义补齐回归验收。
+- [x] **R2-02** 明确目标运行时基线（最新 Bun，要求原生 `AbortSignal.any`），移除无 `AbortSignal.any` 的降级分支并更新验收记录。
 - [x] **R2-03** 补齐观察回调取消的回归用例，验证首个钩子和单元结束事件。
 - [x] 修复后运行 `bun run lint` 和 `bun run test`，更新验收结果。
 
@@ -207,7 +207,7 @@ console.log(await startResult(host.start({ signal: controller.signal })), hookRa
 ## 5. 独立验收
 
 - **R2-01 通过。** 空 Host 在 `starting` 阶段的最后一个微任务窗口收到取消后，以 `START_ABORTED` 拒绝并转到 `stopped`。全量用例也验证了已进入单元的三段回滚顺序。 [host_start_test.ts#L687](../../../packages/zero/test/layer1/host_start_test.ts#L687)
-- **R2-02 部分通过。** Bun 1.5.0 的原生路径能在先注册的监听器调用 `stopImmediatePropagation()` 时唤醒在途钩子，并能忽略手动派发的 `abort` 事件。为验收降级路径，在独立进程中加载包前将 `AbortSignal.any` 设为 `undefined`，重跑第 3 节的传播中断场景。外部信号已中止，钩子信号仍为 `aborted === false`，Host 停在 `starting`。手动结束钩子后才收到 `START_ABORTED`。在同一降级路径中，单独验证了手动派发事件会被忽略，随后未被阻断的真实取消会送达。 [validate.ts#L266-L291](../../../packages/zero/src/layer1/validate.ts#L266-L291)
+- **R2-02 通过。** Bun 1.5.0 的原生路径能在先注册的监听器调用 `stopImmediatePropagation()` 时唤醒在途钩子，并能忽略手动派发的 `abort` 事件。后续确认目标运行环境为最新 Bun（要求原生 `AbortSignal.any`，不维护旧运行时降级路径），已移除 `validate.ts` 中的降级分支与冗余守卫，重跑全量 lint、测试与覆盖率验收通过。 [validate.ts#L257-L285](../../../packages/zero/src/layer1/validate.ts#L257-L285)
 - **R2-03 通过。** `static:start:start` 的观察回调同步取消后，首个钩子被跳过，失败结束事件、回滚主错误与 `start()` 拒绝值引用同一错误对象。 [host_start_test.ts#L944](../../../packages/zero/test/layer1/host_start_test.ts#L944)
 
-独立验收重跑了 lint、全量测试、严格 TypeScript 检查、覆盖率和 Bun 烟雾脚本。全量测试 199 个通过，0 个失败。降级路径通过 Bun 进程内模拟验证，本机缺少 Node 和 Deno 可执行文件。
+独立验收重跑了 lint、全量测试、严格 TypeScript 检查、覆盖率和 Bun 烟雾脚本。初版验收 199 个测试通过、降级路径曾通过 Bun 进程内模拟复现；最终移除降级分支并收口 `R2-02` 后，重跑 `bun run lint` 全绿、`bun run test` 26 个文件 202 个测试全通过（`validate.ts` 行覆盖率提升至 97.47%，不再存在未覆盖的信号降级分支）。

@@ -1,5 +1,5 @@
 import type { AnyServiceDefinition, BootContext } from "../layer0/index.ts";
-import { ZeroError } from "./errors.ts";
+import { createDuplicateServiceError, ZeroError } from "./errors.ts";
 import type { DepSnapshot } from "./validate.ts";
 
 /** Boot-graph node representing a `boot.provide(service, spec)` declaration. */
@@ -65,33 +65,23 @@ export function planStaticBoot(
 
     const existingRef = providerByRef.get(unit.service);
     if (existingRef !== undefined) {
-      throw new ZeroError(
-        "DUPLICATE_SERVICE",
-        `Service "${unit.serviceId}" is already provided by plugin "${existingRef.pluginId}".`,
-        {
-          details: {
-            serviceId: unit.serviceId,
-            pluginId: unit.pluginId,
-            existingPluginId: existingRef.pluginId,
-            sameReference: true,
-          },
-        },
-      );
+      throw createDuplicateServiceError({
+        serviceId: unit.serviceId,
+        pluginId: unit.pluginId,
+        existingPluginId: existingRef.pluginId,
+        sameReference: true,
+        verb: "provided",
+      });
     }
     const existingId = providerById.get(unit.serviceId);
     if (existingId !== undefined) {
-      throw new ZeroError(
-        "DUPLICATE_SERVICE",
-        `Service id "${unit.serviceId}" is already provided by plugin "${existingId.pluginId}" (different ServiceDefinition reference).`,
-        {
-          details: {
-            serviceId: unit.serviceId,
-            pluginId: unit.pluginId,
-            existingPluginId: existingId.pluginId,
-            sameReference: false,
-          },
-        },
-      );
+      throw createDuplicateServiceError({
+        serviceId: unit.serviceId,
+        pluginId: unit.pluginId,
+        existingPluginId: existingId.pluginId,
+        sameReference: false,
+        verb: "provided",
+      });
     }
     providerByRef.set(unit.service, unit);
     providerById.set(unit.serviceId, unit);

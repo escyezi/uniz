@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   createDisposeError,
+  createDuplicateServiceError,
   type DisposeFailure,
   formatDisposeFailure,
   formatErrorSummary,
@@ -222,6 +223,59 @@ describe("layer1 errors", () => {
         error: nullProto,
       }),
     ).toBe('service "core:db" (plugin "core") hook[0]: [unprintable error]');
+  });
+
+  test("createDuplicateServiceError builds frozen DUPLICATE_SERVICE errors for provided/bound and same/different references", () => {
+    const cases: readonly {
+      readonly sameReference: boolean;
+      readonly verb: "provided" | "bound";
+      readonly expectedMessage: string;
+    }[] = [
+      {
+        sameReference: true,
+        verb: "provided",
+        expectedMessage:
+          'Service "core:db" is already provided by plugin "p1".',
+      },
+      {
+        sameReference: false,
+        verb: "provided",
+        expectedMessage:
+          'Service id "core:db" is already provided by plugin "p1" (different ServiceDefinition reference).',
+      },
+      {
+        sameReference: true,
+        verb: "bound",
+        expectedMessage: 'Service "core:db" is already bound by plugin "p1".',
+      },
+      {
+        sameReference: false,
+        verb: "bound",
+        expectedMessage:
+          'Service id "core:db" is already bound by plugin "p1" (different ServiceDefinition reference).',
+      },
+    ];
+
+    for (const c of cases) {
+      const err = createDuplicateServiceError({
+        serviceId: "core:db",
+        pluginId: "p2",
+        existingPluginId: "p1",
+        sameReference: c.sameReference,
+        verb: c.verb,
+      });
+      expect(err).toBeInstanceOf(ZeroError);
+      expect(err.code).toBe("DUPLICATE_SERVICE");
+      expect("cause" in err).toBe(false);
+      expect(err.message).toBe(c.expectedMessage);
+      expect(err.details).toEqual({
+        serviceId: "core:db",
+        pluginId: "p2",
+        existingPluginId: "p1",
+        sameReference: c.sameReference,
+      });
+      expect(Object.isFrozen(err.details)).toBe(true);
+    }
   });
 
   test("createDisposeError builds DISPOSE_FAILED with first failure error as cause and frozen attributed failures in details", () => {
