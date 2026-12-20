@@ -85,6 +85,8 @@ export type HostEvent =
       readonly type: "boot:unit:end";
       readonly unit: StaticUnitIdentity;
       readonly ok: true;
+      readonly startHookCount: number;
+      readonly stopHookCount: number;
       readonly disposeHookCount: number;
     }
   | {
@@ -92,6 +94,8 @@ export type HostEvent =
       readonly unit: StaticUnitIdentity;
       readonly ok: false;
       readonly error: unknown;
+      readonly startHookCount: number;
+      readonly stopHookCount: number;
       readonly disposeHookCount: number;
     }
   | {
@@ -111,6 +115,58 @@ export type HostEvent =
       readonly type: "boot:end";
       readonly ok: false;
       readonly error: unknown;
+    }
+  | {
+      readonly type: "start:start";
+      readonly unitCount: number;
+    }
+  | {
+      readonly type: "static:start:start";
+      readonly unit: StaticUnitIdentity;
+      readonly hookCount: number;
+    }
+  | {
+      readonly type: "static:start:end";
+      readonly unit: StaticUnitIdentity;
+      readonly ok: true;
+    }
+  | {
+      readonly type: "static:start:end";
+      readonly unit: StaticUnitIdentity;
+      readonly ok: false;
+      readonly error: unknown;
+    }
+  | {
+      readonly type: "start:rollback:start";
+      readonly primaryError: unknown;
+      readonly staticStopUnitCount: number;
+      readonly dynamicCount: number;
+      readonly staticDisposeUnitCount: number;
+    }
+  | {
+      readonly type: "start:rollback:end";
+      readonly failures: readonly DisposeFailure[];
+    }
+  | {
+      readonly type: "start:end";
+      readonly ok: true;
+    }
+  | {
+      readonly type: "start:end";
+      readonly ok: false;
+      readonly error: unknown;
+    }
+  | {
+      readonly type: "static:stop:start";
+      readonly unit: StaticUnitIdentity;
+      readonly reason: "rollback" | "shutdown";
+      readonly hookCount: number;
+    }
+  | {
+      readonly type: "static:stop:end";
+      readonly unit: StaticUnitIdentity;
+      readonly reason: "rollback" | "shutdown";
+      readonly failures: readonly DisposeFailure[];
     }
   | {
       readonly type: "dynamic:mount:start";
@@ -158,7 +214,8 @@ export type HostEvent =
     }
   | {
       readonly type: "shutdown:start";
-      readonly fromPhase: "created" | "running";
+      readonly fromPhase: "created" | "booted" | "starting" | "running";
+      readonly staticStopUnitCount: number;
       readonly dynamicCount: number;
       readonly staticDisposeUnitCount: number;
     }
@@ -209,8 +266,8 @@ export function validateHostOptions(options: unknown): ValidatedHostOptions {
     );
   }
   const record = options as Record<string, unknown>;
-  const onEvent = record.onEvent;
-  const onEventError = record.onEventError;
+  const onEvent = record["onEvent"];
+  const onEventError = record["onEventError"];
   if (onEvent !== undefined && typeof onEvent !== "function") {
     throw new ZeroError(
       "INVALID_ARGUMENT",
@@ -249,6 +306,8 @@ function freezeHostEvent(event: HostEvent): HostEvent {
         units: Object.freeze([...event.units]),
       });
     case "boot:rollback:end":
+    case "start:rollback:end":
+    case "static:stop:end":
     case "dynamic:unmount:end":
     case "static:dispose:end":
     case "shutdown:end":

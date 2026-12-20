@@ -361,6 +361,8 @@ async function verifyEndToEnd(
   const disposed = new Set<string>();
   const alive = new Set<string>();
   const startOrder: string[] = [];
+  const lifecycleStartOrder: string[] = [];
+  const lifecycleStopOrder: string[] = [];
   const disposeOrder: string[] = [];
   let active = false;
 
@@ -375,6 +377,17 @@ async function verifyEndToEnd(
 
     const hookCount = 1 + (Number.parseInt(node.id.slice(1), 10) % 3);
     for (let hookIndex = 0; hookIndex < hookCount; hookIndex++) {
+      ctx.onStart(() => {
+        lifecycleStartOrder.push(`${node.id}:h${hookIndex}`);
+      });
+      ctx.onStop(() => {
+        // Every onStop must complete strictly before any static onDispose runs.
+        expect(
+          disposeOrder.length,
+          `${label}: onStop ran after onDispose for ${node.id}`,
+        ).toBe(0);
+        lifecycleStopOrder.push(`${node.id}:h${hookIndex}`);
+      });
       ctx.onDispose(() => {
         disposeOrder.push(`${node.id}:h${hookIndex}`);
         for (const upstream of effectiveUpstreams(node, nodes)) {
@@ -425,8 +438,19 @@ async function verifyEndToEnd(
   if (!injectFailure) {
     await host.boot(plugins);
     expect(startOrder, label).toEqual(plannedNodes.map((node) => node.id));
+    expect(host.phase(), label).toBe("booted");
+    expect(lifecycleStartOrder, label).toEqual([]);
+
+    const expectedStartHookOrder = plannedNodes.flatMap((node) => {
+      const count = 1 + (Number.parseInt(node.id.slice(1), 10) % 3);
+      return Array.from({ length: count }, (_, i) => `${node.id}:h${i}`);
+    });
+    await host.start();
     expect(host.phase(), label).toBe("running");
+    expect(lifecycleStartOrder, label).toEqual(expectedStartHookOrder);
+
     await host.shutdown();
+    expect(lifecycleStopOrder, label).toEqual(expectedHookOrder(plannedNodes));
     expect(disposeOrder, label).toEqual(expectedHookOrder(plannedNodes));
     expect(disposed, label).toEqual(new Set(nodes.map((node) => node.id)));
     expect(alive.size, label).toBe(0);
@@ -443,6 +467,8 @@ async function verifyEndToEnd(
   expect(startOrder, label).toEqual(
     plannedNodes.slice(0, failureIndex + 1).map((node) => node.id),
   );
+  expect(lifecycleStartOrder, label).toEqual([]);
+  expect(lifecycleStopOrder, label).toEqual([]);
   if (failureMode === 2) {
     expect(bootError, label).toMatchObject({ code: "INVALID_SERVICE_VALUE" });
   } else {

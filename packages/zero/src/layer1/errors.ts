@@ -12,8 +12,33 @@ export type ZeroErrorCode =
   | "MISSING_DEPENDENCY"
   | "DEPENDENCY_CYCLE"
   | "SERVICE_NOT_FOUND"
+  | "START_ABORTED"
   | "DISPOSE_FAILED"
   | "ROLLBACK_FAILED";
+
+/** Attributed cleanup failure emitted by a static boot unit hook (`"stop"` or `"static"`). */
+export type StaticUnitHookFailure<TStage extends "stop" | "static"> =
+  | {
+      readonly stage: TStage;
+      readonly pluginId: string;
+      readonly unitKind: "provide";
+      readonly serviceId: string;
+      readonly unitLabel: string;
+      readonly hookIndex: number;
+      readonly error: unknown;
+    }
+  | {
+      readonly stage: TStage;
+      readonly pluginId: string;
+      readonly unitKind: "run";
+      readonly runName: string;
+      readonly unitLabel: string;
+      readonly hookIndex: number;
+      readonly error: unknown;
+    };
+
+/** Cleanup failure emitted by a static boot unit's `onStop` hook. */
+export type StaticStopFailure = StaticUnitHookFailure<"stop">;
 
 /** Cleanup failure emitted by a dynamic plugin's `onDispose` hook. */
 export interface DynamicDisposeFailure {
@@ -24,28 +49,11 @@ export interface DynamicDisposeFailure {
 }
 
 /** Cleanup failure emitted by a static boot unit's `onDispose` hook. */
-export type StaticDisposeFailure =
-  | {
-      readonly stage: "static";
-      readonly pluginId: string;
-      readonly unitKind: "provide";
-      readonly serviceId: string;
-      readonly unitLabel: string;
-      readonly hookIndex: number;
-      readonly error: unknown;
-    }
-  | {
-      readonly stage: "static";
-      readonly pluginId: string;
-      readonly unitKind: "run";
-      readonly runName: string;
-      readonly unitLabel: string;
-      readonly hookIndex: number;
-      readonly error: unknown;
-    };
+export type StaticDisposeFailure = StaticUnitHookFailure<"static">;
 
-/** Attributed cleanup failure recorded during teardown or rollback. */
-export type DisposeFailure = DynamicDisposeFailure | StaticDisposeFailure;
+/** Attributed cleanup failure recorded during stop, teardown, or rollback. */
+export type DisposeFailure =
+  StaticStopFailure | DynamicDisposeFailure | StaticDisposeFailure;
 
 interface ZeroErrorDetailsTable {
   readonly INVALID_ARGUMENT: {
@@ -104,6 +112,9 @@ interface ZeroErrorDetailsTable {
     readonly context: string;
     readonly sameIdProviderPluginId?: string;
   };
+  readonly START_ABORTED: {
+    readonly reason: "shutdown" | "signal";
+  };
   readonly DISPOSE_FAILED: {
     readonly operation: string;
     readonly failures: readonly DisposeFailure[];
@@ -126,6 +137,32 @@ export interface ZeroErrorOptions<C extends ZeroErrorCode = ZeroErrorCode> {
 
 const EMPTY_DISPOSE_FAILURES: readonly DisposeFailure[] = Object.freeze([]);
 
+function freezeStaticFailure<TStage extends "stop" | "static">(
+  failure: StaticUnitHookFailure<TStage>,
+): StaticUnitHookFailure<TStage> {
+  return Object.freeze(
+    failure.unitKind === "provide"
+      ? {
+          stage: failure.stage,
+          pluginId: failure.pluginId,
+          unitKind: "provide" as const,
+          serviceId: failure.serviceId,
+          unitLabel: failure.unitLabel,
+          hookIndex: failure.hookIndex,
+          error: failure.error,
+        }
+      : {
+          stage: failure.stage,
+          pluginId: failure.pluginId,
+          unitKind: "run" as const,
+          runName: failure.runName,
+          unitLabel: failure.unitLabel,
+          hookIndex: failure.hookIndex,
+          error: failure.error,
+        },
+  );
+}
+
 /** Creates a frozen defensive copy of a `DisposeFailure`. */
 export function freezeDisposeFailure(failure: DisposeFailure): DisposeFailure {
   if (failure.stage === "dynamic") {
@@ -136,27 +173,9 @@ export function freezeDisposeFailure(failure: DisposeFailure): DisposeFailure {
       error: failure.error,
     });
   }
-  return Object.freeze(
-    failure.unitKind === "provide"
-      ? {
-          stage: "static" as const,
-          pluginId: failure.pluginId,
-          unitKind: "provide" as const,
-          serviceId: failure.serviceId,
-          unitLabel: failure.unitLabel,
-          hookIndex: failure.hookIndex,
-          error: failure.error,
-        }
-      : {
-          stage: "static" as const,
-          pluginId: failure.pluginId,
-          unitKind: "run" as const,
-          runName: failure.runName,
-          unitLabel: failure.unitLabel,
-          hookIndex: failure.hookIndex,
-          error: failure.error,
-        },
-  );
+  return failure.stage === "stop"
+    ? freezeStaticFailure(failure)
+    : freezeStaticFailure(failure);
 }
 
 /** Creates a frozen defensive copy of a `DisposeFailure` list. */
@@ -228,6 +247,9 @@ export function formatErrorSummary(error: unknown): string {
 
 /** Formats an attributed `DisposeFailure` into a concise diagnostic entry. */
 export function formatDisposeFailure(failure: DisposeFailure): string {
+  if (failure.stage === "stop") {
+    return `${failure.unitLabel} onStop[${failure.hookIndex}]: ${formatErrorSummary(failure.error)}`;
+  }
   const owner =
     failure.stage === "dynamic"
       ? `dynamic plugin "${failure.pluginId}"`

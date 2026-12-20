@@ -5,13 +5,17 @@ import {
 } from "../../src/layer0/plugin.ts";
 import { defineService } from "../../src/layer0/service.ts";
 import {
+  addAbortListenerOnce,
   assertArray,
   assertHookFunction,
   assertNotThenable,
   assertValidId,
   getThenMethod,
+  readAbortSignalAborted,
+  tryReadAbortSignalReason,
   validateDynamicPlugin,
   validateService,
+  validateSignalOptions,
   validateSpec,
   validateStaticPlugin,
 } from "../../src/layer1/validate.ts";
@@ -324,16 +328,151 @@ describe("layer1 validate", () => {
     );
   });
 
-  test("assertHookFunction accepts functions and rejects non-functions", () => {
+  test("assertHookFunction accepts functions and rejects non-functions with hook-specific message", () => {
     expect(() => assertHookFunction(() => {}, "ctx")).not.toThrow();
-    expect(() => assertHookFunction(async () => {}, "ctx")).not.toThrow();
+    expect(() =>
+      assertHookFunction(async () => {}, "ctx", "onStart"),
+    ).not.toThrow();
 
     for (const invalid of [null, undefined, 123, "fn", {}, { call() {} }]) {
-      expectZeroError(
-        () => assertHookFunction(invalid, "ctx"),
+      const err = expectZeroError(
+        () => assertHookFunction(invalid, "ctx", "onStop"),
         "INVALID_ARGUMENT",
       );
+      expect(err.message).toContain("onStop hook must be a function");
+      expect(err.details).toEqual({ context: "ctx", field: "hook" });
     }
+  });
+
+  test("validateSignalOptions validates options once, rejects forged AbortSignal prototypes, and bridges abort safely", () => {
+    expect(validateSignalOptions(undefined, "host.start(options)")).toBe(
+      undefined,
+    );
+    expect(validateSignalOptions({}, "host.start(options)")).toBe(undefined);
+    expect(
+      validateSignalOptions({ signal: undefined }, "host.start(options)"),
+    ).toBe(undefined);
+
+    const ac = new AbortController();
+    let reads = 0;
+    const oneShotOpts = {
+      get signal() {
+        reads += 1;
+        return reads === 1 ? ac.signal : ("corrupted" as unknown);
+      },
+    };
+    expect(validateSignalOptions(oneShotOpts, "host.start(options)")).toBe(
+      ac.signal,
+    );
+    expect(reads).toBe(1);
+
+    for (const invalidOpts of [null, "bad", 123, true, []]) {
+      const err = expectZeroError(
+        () => validateSignalOptions(invalidOpts, "host.start(options)"),
+        "INVALID_ARGUMENT",
+      );
+      expect(err.details).toEqual({ context: "host.start(options)" });
+    }
+
+    const forgedBare = Object.create(AbortSignal.prototype) as unknown;
+    const forgedShadowed = Object.create(AbortSignal.prototype, {
+      aborted: { value: false },
+    }) as unknown;
+    const proxiedSignal = new Proxy(ac.signal, {});
+
+    for (const badSignal of [
+      null,
+      123,
+      "abort",
+      {},
+      { aborted: false },
+      forgedBare,
+      forgedShadowed,
+      proxiedSignal,
+    ]) {
+      const err = expectZeroError(
+        () =>
+          validateSignalOptions(
+            { signal: badSignal },
+            "host.shutdown(options)",
+          ),
+        "INVALID_ARGUMENT",
+      );
+      expect(err.details).toEqual({
+        context: "host.shutdown(options)",
+        field: "signal",
+      });
+    }
+
+    // Throwing signal getter propagates directly without being converted to INVALID_ARGUMENT.
+    const getterBoom = new Error("signal getter boom");
+    expect(() =>
+      validateSignalOptions(
+        {
+          get signal(): AbortSignal {
+            throw getterBoom;
+          },
+        },
+        "host.start(options)",
+      ),
+    ).toThrow(getterBoom);
+
+    // Intrinsic AbortSignal helpers work and detach cleanly.
+    const ac2 = new AbortController();
+    expect(readAbortSignalAborted(ac2.signal)).toBe(false);
+    let fires = 0;
+    const detach = addAbortListenerOnce(ac2.signal, () => {
+      fires += 1;
+    });
+    detach();
+    detach(); // idempotent
+    ac2.abort("custom-reason");
+    expect(fires).toBe(0);
+    expect(readAbortSignalAborted(ac2.signal)).toBe(true);
+    expect(tryReadAbortSignalReason(ac2.signal)).toEqual({
+      ok: true,
+      reason: "custom-reason",
+    });
+
+    // Real AbortSignal with shadowed own aborted/reason properties still reads intrinsic slots.
+    const ac3 = new AbortController();
+    Object.defineProperty(ac3.signal, "aborted", {
+      get() {
+        throw new Error("evil aborted");
+      },
+    });
+    Object.defineProperty(ac3.signal, "reason", {
+      get() {
+        throw new Error("evil reason");
+      },
+    });
+    expect(validateSignalOptions({ signal: ac3.signal }, "ctx")).toBe(
+      ac3.signal,
+    );
+    ac3.abort("true-reason");
+    expect(readAbortSignalAborted(ac3.signal)).toBe(true);
+    expect(tryReadAbortSignalReason(ac3.signal)).toEqual({
+      ok: true,
+      reason: "true-reason",
+    });
+
+    // addAbortListenerOnce ignores synthetic abort events and still fires on real abort
+    // even when an existing listener stops immediate propagation.
+    const ac4 = new AbortController();
+    ac4.signal.addEventListener("abort", (event) => {
+      event.stopImmediatePropagation();
+    });
+    let fires4 = 0;
+    const detach4 = addAbortListenerOnce(ac4.signal, () => {
+      fires4 += 1;
+    });
+    ac4.signal.dispatchEvent(new Event("abort"));
+    expect(fires4).toBe(0);
+    ac4.abort("real-abort");
+    expect(fires4).toBe(1);
+    ac4.signal.dispatchEvent(new Event("abort"));
+    expect(fires4).toBe(1);
+    detach4();
   });
 
   test("getThenMethod reads .then once and propagates throwing getters", () => {

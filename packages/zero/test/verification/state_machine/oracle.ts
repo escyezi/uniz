@@ -17,12 +17,14 @@ import {
 export const PHASE_RANK: Readonly<Record<HostPhase, number>> = Object.freeze({
   created: 0,
   booting: 1,
-  running: 2,
-  shutting_down: 3,
-  stopped: 4,
+  booted: 2,
+  starting: 3,
+  running: 4,
+  shutting_down: 5,
+  stopped: 6,
 });
 
-/** All 14 error codes specified by Layer 1. */
+/** All 15 error codes specified by Layer 1. */
 export const ALL_ZERO_ERROR_CODES: readonly ZeroErrorCode[] = Object.freeze([
   "INVALID_ARGUMENT",
   "INVALID_SERVICE_VALUE",
@@ -36,9 +38,15 @@ export const ALL_ZERO_ERROR_CODES: readonly ZeroErrorCode[] = Object.freeze([
   "MISSING_DEPENDENCY",
   "DEPENDENCY_CYCLE",
   "SERVICE_NOT_FOUND",
+  "START_ABORTED",
   "DISPOSE_FAILED",
   "ROLLBACK_FAILED",
 ]);
+
+/** Reports whether `phase` is a quiescent active phase (`booted` or `running`). */
+export function isActiveQuiescentPhase(phase: HostPhase): boolean {
+  return phase === "booted" || phase === "running";
+}
 
 /** Deterministic zero-dependency PRNG (xorshift32). */
 export interface Rng {
@@ -172,10 +180,10 @@ export function snapshotsEqual<K, V>(
   return true;
 }
 
-/** Recorded dispose hook descriptor tracked independently by the Reference Oracle. */
+/** Recorded dispose/stop hook descriptor tracked independently by the Reference Oracle. */
 export interface TrackedHook {
   readonly hookId: string;
-  readonly kind: "static" | "dynamic";
+  readonly kind: "static" | "stop" | "dynamic";
   readonly ownerId: string;
   readonly unitId?: string;
   readonly expectedRuns: number;
@@ -308,6 +316,8 @@ export function createEmptyTelemetry(): RunTelemetry {
     phasesObserved: {
       created: 0,
       booting: 0,
+      booted: 0,
+      starting: 0,
       running: 0,
       shutting_down: 0,
       stopped: 0,
@@ -326,6 +336,7 @@ export function createEmptyTelemetry(): RunTelemetry {
       MISSING_DEPENDENCY: 0,
       DEPENDENCY_CYCLE: 0,
       SERVICE_NOT_FOUND: 0,
+      START_ABORTED: 0,
       DISPOSE_FAILED: 0,
       ROLLBACK_FAILED: 0,
     },
@@ -350,6 +361,10 @@ export class HostOracle {
   readonly staticPluginIds = new Set<string>();
   readonly bindings = new Map<AnyServiceDefinition, OracleBinding>();
   readonly mounted: OracleMountedPlugin[] = [];
+  readonly staticStartHookExpectedOrder: string[] = [];
+  readonly staticStartTimeline: string[] = [];
+  readonly staticStopHookStack: string[] = [];
+  readonly staticStopErrorsInRegOrder: ExpectedErrorMatcher[] = [];
   readonly staticHookStack: string[] = [];
   readonly staticDisposeErrorsInRegOrder: ExpectedErrorMatcher[] = [];
   readonly fatalErrors: Error[] = [];
@@ -405,6 +420,8 @@ export class HostOracle {
           (this.staticUnitTotalHooks.get(hook.unitId) ?? 0) + hook.expectedRuns,
         );
       }
+    } else if (hook.kind === "stop") {
+      this.staticStopHookStack.push(hook.hookId);
     }
   }
 
@@ -464,6 +481,10 @@ export class HostOracle {
     this.staticPluginIds.clear();
     this.bindings.clear();
     this.mounted.length = 0;
+    this.staticStartHookExpectedOrder.length = 0;
+    this.staticStartTimeline.length = 0;
+    this.staticStopHookStack.length = 0;
+    this.staticStopErrorsInRegOrder.length = 0;
     this.staticHookStack.length = 0;
     this.staticDisposeErrorsInRegOrder.length = 0;
     this.inFlightShutdownPromise = null;
@@ -531,15 +552,16 @@ export function assertAllInvariants(
       `Mounted mismatch: expected [${oracle.mounted.map((m) => m.id).join(", ")}], got length ${snap1.length}`,
     );
   }
-  if (actualPhase !== "running" && snap1.length !== 0) {
+  const isActive = isActiveQuiescentPhase(actualPhase);
+  if (!isActive && snap1.length !== 0) {
     oracle.fail(
       "MOUNTED_EXACT_SNAPSHOT",
-      `Non-running quiescent phase "${actualPhase}" has non-empty mountedPlugins()`,
+      `Non-active quiescent phase "${actualPhase}" has non-empty mountedPlugins()`,
     );
   }
 
   // 3. BINDINGS_EXACT_AND_GATED
-  if (actualPhase === "running") {
+  if (isActive) {
     for (const [svc, binding] of oracle.bindings) {
       const used = host.use(svc as ServiceDefinition<unknown>);
       const tried = host.tryUse(svc as ServiceDefinition<unknown>);
@@ -592,7 +614,7 @@ export function assertAllInvariants(
   }
 
   // 8. ID_SPACE_CONSISTENCY (no duplicate ids among active static + mounted dynamic)
-  if (actualPhase === "running") {
+  if (isActive) {
     const activeIds = new Set<string>(oracle.staticPluginIds);
     for (const entry of oracle.mounted) {
       if (activeIds.has(entry.id)) {
@@ -627,7 +649,7 @@ export function assertAllInvariants(
       `inspect().dynamicPlugins mismatch: expected [${oracleDynIds.join(", ")}], got [${inspectDynIds.join(", ")}]`,
     );
   }
-  if (actualPhase === "running") {
+  if (isActive) {
     if (
       inspectSnap.staticPlugins.length !== oracle.staticPluginIds.size ||
       inspectSnap.staticPlugins.some((id) => !oracle.staticPluginIds.has(id))
@@ -650,7 +672,7 @@ export function assertAllInvariants(
   ) {
     oracle.fail(
       "INSPECT_SNAPSHOT",
-      `Non-running quiescent phase "${actualPhase}" has non-empty inspect() lists`,
+      `Non-active quiescent phase "${actualPhase}" has non-empty inspect() lists`,
     );
   }
   try {
@@ -884,7 +906,7 @@ function assertDisposeFailuresList(
 }
 
 /**
- * Exercises all 10 Host methods from inside a callback or concurrent phase window,
+ * Exercises all 11 Host methods from inside a callback or concurrent phase window,
  * checking exact phase/re-entrancy contracts against the Layer 1 matrix.
  */
 export function runHostMatrixProbe(
@@ -899,10 +921,12 @@ export function runHostMatrixProbe(
     | "mount_rollback"
     | "mountAll_rollback"
     | "unmount_dispose"
+    | "shutdown_stop"
     | "shutdown_phase1"
     | "shutdown_phase2"
     | "concurrent_boot"
     | "concurrent_boot_rollback"
+    | "concurrent_start"
     | "concurrent_shutdown",
   dummyDyn: DynamicPluginDefinition,
   probeSvc: ServiceDefinition<unknown>,
@@ -910,7 +934,7 @@ export function runHostMatrixProbe(
 ): void {
   bumpCounter(telemetry.inCallbackProbes, probeContext);
 
-  const isRunningSync =
+  const isActiveSync =
     probeContext === "mount" ||
     probeContext === "mount_rollback" ||
     probeContext === "mountAll_rollback" ||
@@ -921,17 +945,21 @@ export function runHostMatrixProbe(
     probeContext === "boot_rollback" ||
     probeContext === "concurrent_boot" ||
     probeContext === "concurrent_boot_rollback";
+  const isStarting = probeContext === "concurrent_start";
   const isShuttingDown =
+    probeContext === "shutdown_stop" ||
     probeContext === "shutdown_phase1" ||
     probeContext === "shutdown_phase2" ||
     probeContext === "concurrent_shutdown";
 
   // 1. phase()
-  const expectedPhase: HostPhase = isRunningSync
-    ? "running"
+  const expectedPhase: HostPhase = isActiveSync
+    ? oracle.phase
     : isBooting
       ? "booting"
-      : "shutting_down";
+      : isStarting
+        ? "starting"
+        : "shutting_down";
   telemetry.phasesObserved[expectedPhase] += 1;
   if (host.phase() !== expectedPhase) {
     oracle.fail(
@@ -993,8 +1021,38 @@ export function runHostMatrixProbe(
     ),
   );
 
+  // 3b. start() -> REENTRANT_OPERATION in booted sync callbacks, INVALID_PHASE everywhere else
+  const expectedStartCode: ZeroErrorCode =
+    isActiveSync && expectedPhase === "booted"
+      ? "REENTRANT_OPERATION"
+      : "INVALID_PHASE";
+  const startP = callAsyncNeverSyncThrow(
+    () => host.start(),
+    `${probeContext}:start()`,
+    oracle,
+  );
+  oracle.pendingProbeAssertions.push(
+    startP.then(
+      () => {
+        oracle.fail(
+          "PHASE_MONOTONIC",
+          `In ${probeContext}: start() unexpectedly resolved`,
+        );
+      },
+      (err) => {
+        assertZeroError(
+          err,
+          expectedStartCode,
+          oracle,
+          telemetry,
+          `${probeContext}:start()`,
+        );
+      },
+    ),
+  );
+
   // 4, 5, 6. mount / mountAll / unmount
-  const expectedMutCode: ZeroErrorCode = isRunningSync
+  const expectedMutCode: ZeroErrorCode = isActiveSync
     ? "REENTRANT_OPERATION"
     : "INVALID_PHASE";
   for (const [name, op] of [
@@ -1020,8 +1078,8 @@ export function runHostMatrixProbe(
   }
 
   // 7, 8. use / tryUse
-  if (isRunningSync) {
-    // Reading frozen binding table is ALLOWED inside running sync callbacks.
+  if (isActiveSync || isStarting) {
+    // Reading frozen binding table is ALLOWED inside booted/running sync callbacks and starting.
     const binding = oracle.bindings.get(probeSvc);
     if (binding !== undefined) {
       const u = host.use(probeSvc);
@@ -1063,7 +1121,10 @@ export function runHostMatrixProbe(
     }
   }
 
-  // 9. shutdown()
+  // 9. shutdown() (skip destructive shutdown() during non-interrupting concurrent_start probe)
+  if (isStarting) {
+    return;
+  }
   const shutdownP = callAsyncNeverSyncThrow(
     () => host.shutdown(),
     `${probeContext}:shutdown()`,
@@ -1083,7 +1144,7 @@ export function runHostMatrixProbe(
     // the outer shutdown call validates the actual settlement.
     void shutdownP.catch(() => {});
   } else {
-    const expectedShutdownCode: ZeroErrorCode = isRunningSync
+    const expectedShutdownCode: ZeroErrorCode = isActiveSync
       ? "REENTRANT_OPERATION"
       : "INVALID_PHASE";
     oracle.pendingProbeAssertions.push(
@@ -1133,14 +1194,20 @@ export function probeRevokedContext(
       }
     }
   } else if (entry.kind === "boot_unit") {
-    try {
-      entry.ctx.onDispose(() => {});
-      oracle.fail(
-        "CONTEXT_REVOKED",
-        "Revoked BootContext.onDispose allowed call",
-      );
-    } catch (err) {
-      assertZeroError(err, "CONTEXT_REVOKED", oracle, telemetry, "revoked");
+    for (const op of [
+      () => entry.ctx.onStart(() => {}),
+      () => entry.ctx.onStop(() => {}),
+      () => entry.ctx.onDispose(() => {}),
+    ]) {
+      try {
+        op();
+        oracle.fail(
+          "CONTEXT_REVOKED",
+          "Revoked BootContext lifecycle/dispose hook allowed call",
+        );
+      } catch (err) {
+        assertZeroError(err, "CONTEXT_REVOKED", oracle, telemetry, "revoked");
+      }
     }
   } else {
     for (const op of [

@@ -2,11 +2,14 @@ import type {
   AnyServiceDefinition,
   BootContext,
   BootRegisterContext,
+  LifecycleHook,
   MountContext,
 } from "../layer0/index.ts";
 import {
   type DynamicDisposeFailure,
   type StaticDisposeFailure,
+  type StaticStopFailure,
+  type StaticUnitHookFailure,
   ZeroError,
   type ZeroErrorDetails,
 } from "./errors.ts";
@@ -238,38 +241,64 @@ export function createBootCollector(): BootCollector {
   };
 }
 
-/** Creates a revocable `BootContext` with frozen `deps` / `optDeps` snapshots and unit-owned cleanup hooks. */
+/** Creates a revocable `BootContext` with frozen `deps` / `optDeps` snapshots and unit-owned lifecycle/cleanup hooks. */
 export function createBootUnitScope(
-  unit: Pick<BootUnit, "pluginId" | "label">,
+  { pluginId, label: unitLabel }: Pick<BootUnit, "pluginId" | "label">,
   deps: Readonly<Record<string, unknown>>,
   optDeps: Readonly<Record<string, unknown>>,
 ): {
   readonly ctx: BootContext<unknown, unknown>;
+  readonly startHooks: readonly LifecycleHook[];
+  readonly stopHooks: readonly LifecycleHook[];
   readonly hooks: readonly AsyncDisposeHook[];
   readonly revoke: () => void;
 } {
-  const { assertActive, revoke } = createRevocation(
-    `BootContext for ${unit.label}`,
+  const { assertActive, revoke: revokeFlag } = createRevocation(
+    `BootContext for ${unitLabel}`,
     {
       contextKind: "boot_unit",
-      pluginId: unit.pluginId,
-      unitLabel: unit.label,
+      pluginId,
+      unitLabel,
     },
   );
-  const hooks: AsyncDisposeHook[] = [];
+  // Keep hook arrays off the closures captured by `ctx` via nullable slots so a retained revoked
+  // `BootContext` cannot pin `onStart`/`onStop`/`onDispose` closures after `revoke()`.
+  const startHooks: LifecycleHook[] = [];
+  const stopHooks: LifecycleHook[] = [];
+  const disposeHooks: AsyncDisposeHook[] = [];
+  let startHooksSlot: LifecycleHook[] | null = startHooks;
+  let stopHooksSlot: LifecycleHook[] | null = stopHooks;
+  let disposeHooksSlot: AsyncDisposeHook[] | null = disposeHooks;
+
+  const revoke = (): void => {
+    revokeFlag();
+    startHooksSlot = null;
+    stopHooksSlot = null;
+    disposeHooksSlot = null;
+  };
 
   const ctx: BootContext<unknown, unknown> = Object.freeze({
-    id: unit.pluginId,
+    id: pluginId,
     deps,
     optDeps,
+    onStart(hook: LifecycleHook) {
+      assertActive();
+      assertHookFunction(hook, unitLabel, "onStart");
+      startHooksSlot!.push(hook);
+    },
+    onStop(hook: LifecycleHook) {
+      assertActive();
+      assertHookFunction(hook, unitLabel, "onStop");
+      stopHooksSlot!.push(hook);
+    },
     onDispose(hook: AsyncDisposeHook) {
       assertActive();
-      assertHookFunction(hook, unit.label);
-      hooks.push(hook);
+      assertHookFunction(hook, unitLabel, "onDispose");
+      disposeHooksSlot!.push(hook);
     },
   });
 
-  return { ctx, hooks, revoke };
+  return { ctx, startHooks, stopHooks, hooks: disposeHooks, revoke };
 }
 
 /** Creates a revocable `MountContext` backed by a frozen `ReadonlyServiceRegistry` for one dynamic plugin. */
@@ -343,21 +372,22 @@ export function runSyncDisposeHooks(
   return failures;
 }
 
-/** Runs static cleanup hooks sequentially in LIFO order, returning attributed failures without aborting teardown. */
-export async function runAsyncDisposeHooks(
-  hooks: readonly AsyncDisposeHook[],
+async function runAsyncUnitHooks<TStage extends "stop" | "static", THook>(
+  stage: TStage,
+  hooks: readonly THook[],
   unit: StaticUnitIdentity,
-): Promise<StaticDisposeFailure[]> {
-  const failures: StaticDisposeFailure[] = [];
+  invoke: (hook: THook) => void | Promise<void>,
+): Promise<StaticUnitHookFailure<TStage>[]> {
+  const failures: StaticUnitHookFailure<TStage>[] = [];
   for (let i = hooks.length - 1; i >= 0; i--) {
     try {
-      await hooks[i]!();
+      await invoke(hooks[i]!);
     } catch (error) {
       failures.push(
         Object.freeze(
           unit.kind === "provide"
             ? {
-                stage: "static" as const,
+                stage,
                 pluginId: unit.pluginId,
                 unitKind: "provide" as const,
                 serviceId: unit.serviceId,
@@ -366,7 +396,7 @@ export async function runAsyncDisposeHooks(
                 error,
               }
             : {
-                stage: "static" as const,
+                stage,
                 pluginId: unit.pluginId,
                 unitKind: "run" as const,
                 runName: unit.runName,
@@ -379,4 +409,21 @@ export async function runAsyncDisposeHooks(
     }
   }
   return failures;
+}
+
+/** Runs static `onStop` hooks sequentially in LIFO order, returning attributed failures without aborting teardown. */
+export function runAsyncStopHooks(
+  hooks: readonly LifecycleHook[],
+  unit: StaticUnitIdentity,
+  signal: AbortSignal,
+): Promise<StaticStopFailure[]> {
+  return runAsyncUnitHooks("stop", hooks, unit, (hook) => hook(signal));
+}
+
+/** Runs static cleanup hooks sequentially in LIFO order, returning attributed failures without aborting teardown. */
+export function runAsyncDisposeHooks(
+  hooks: readonly AsyncDisposeHook[],
+  unit: StaticUnitIdentity,
+): Promise<StaticDisposeFailure[]> {
+  return runAsyncUnitHooks("static", hooks, unit, (hook) => hook());
 }

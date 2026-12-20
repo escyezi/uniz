@@ -1,6 +1,6 @@
 # Step 1 Review 记录：`src/layer2/scoped/` 代码与测试审查
 
-所属总体计划：[README.md](./README.md)  
+所属总体计划：[PLAN.md](./PLAN.md)  
 对应设计计划：[step1-scoped.md](./step1-scoped.md)  
 审查基线：`da17b5f`（`wip(layer2): scoped registries`）  
 日期：2026-12-16  

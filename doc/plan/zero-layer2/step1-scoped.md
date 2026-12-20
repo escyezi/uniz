@@ -1,6 +1,6 @@
 # Step 1 详细计划：`src/layer2/scoped/` 与 `src/layer2/derived/` 作用域容器、注册表与懒派生原语
 
-所属总体计划：[README.md](./README.md)  
+所属总体计划：[PLAN.md](./PLAN.md)  
 状态：已完成（已按 [step1-scoped-review2.md](./step1-scoped-review2.md) `R2-02` 移除 `deriveEach` 并抽离 `src/layer2/derived/`，并按 [step1-scoped-review3.md](./step1-scoped-review3.md) 完成三次审查收口）  
 目标目录：`packages/zero/src/layer2/scoped/`、`packages/zero/src/layer2/derived/`  
 目标测试：`packages/zero/test/layer2/scoped_test.ts`、`packages/zero/test/layer2/derived_test.ts`

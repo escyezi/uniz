@@ -1,6 +1,6 @@
 # Step 3 详细计划：`src/layer2/event_bus/` 多主题类型化事件总线
 
-所属总体计划：[README.md](./README.md)  
+所属总体计划：[PLAN.md](./PLAN.md)  
 状态：已完成（已通过全套门禁、100% Layer 2 覆盖率与严格 `tsc` 探针验收）  
 日期：2026-12-18  
 目标目录：`packages/zero/src/layer2/event_bus/`、`packages/zero/src/layer2/_internal/`  
@@ -66,4 +66,4 @@ packages/zero/src/layer2/
 - [x] 在 `packages/zero/src/layer2/index.ts` 重导出 `./event_bus/index.ts`，更新 `packages/zero/src/layer2/README.md` 与 `packages/zero/test/boundary/zero_dependencies_test.ts`；
 - [x] 编写 `packages/zero/test/layer2/event_bus_test.ts` 覆盖多主题派发、静态/动态订阅、故障隔离、`onError`、并发快照、GC 回收与编译期类型契约（Layer 2 全 20 文件 100.00% Funcs / 100.00% Lines）；
 - [x] 运行 `bun run lint`、`bun run test`、Layer 2 覆盖率与严格 `tsc` 探针全量验收；
-- [x] 复查变更执行路径复杂度与测试耦合度，更新本文档及 `doc/plan/zero-layer2/README.md` 状态后收尾。
+- [x] 复查变更执行路径复杂度与测试耦合度，更新本文档及 `doc/plan/zero-layer2/PLAN.md` 状态后收尾。

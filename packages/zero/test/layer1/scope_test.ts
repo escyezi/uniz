@@ -7,6 +7,7 @@ import {
   createBootUnitScope,
   createMountScope,
   runAsyncDisposeHooks,
+  runAsyncStopHooks,
   runSyncDisposeHooks,
 } from "../../src/layer1/scope.ts";
 import { createDeferred, expectZeroError } from "./test_helpers.ts";
@@ -150,17 +151,41 @@ describe("layer1 scope primitives", () => {
     expect(scope.ctx.optDeps).toBe(optDeps);
 
     const shared = () => {};
+    scope.ctx.onStart(shared);
+    scope.ctx.onStart(shared);
+    scope.ctx.onStop(shared);
+    scope.ctx.onStop(shared);
     scope.ctx.onDispose(shared);
     scope.ctx.onDispose(shared);
+    expect(scope.startHooks).toEqual([shared, shared]);
+    expect(scope.stopHooks).toEqual([shared, shared]);
     expect(scope.hooks).toEqual([shared, shared]);
 
+    expectZeroError(
+      () => scope.ctx.onStart("not-a-fn" as never),
+      "INVALID_ARGUMENT",
+    );
+    expectZeroError(
+      () => scope.ctx.onStop("not-a-fn" as never),
+      "INVALID_ARGUMENT",
+    );
     expectZeroError(
       () => scope.ctx.onDispose("not-a-fn" as never),
       "INVALID_ARGUMENT",
     );
+    expect(scope.startHooks.length).toBe(2);
+    expect(scope.stopHooks.length).toBe(2);
     expect(scope.hooks.length).toBe(2);
 
     scope.revoke();
+    expectZeroError(
+      () => scope.ctx.onStart("not-a-fn" as never),
+      "CONTEXT_REVOKED",
+    );
+    expectZeroError(
+      () => scope.ctx.onStop("not-a-fn" as never),
+      "CONTEXT_REVOKED",
+    );
     const revoked = expectZeroError(
       () => scope.ctx.onDispose("not-a-fn" as never),
       "CONTEXT_REVOKED",
@@ -308,6 +333,80 @@ describe("layer1 scope primitives", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+
+  test("runAsyncStopHooks runs hooks sequentially in LIFO order with AbortSignal and collects stage='stop' failures", async () => {
+    const unit = {
+      kind: "run" as const,
+      pluginId: "core",
+      runName: "worker",
+      label: 'boot.run "worker" (plugin "core")',
+    };
+    const ac = new AbortController();
+    expect(await runAsyncStopHooks([], unit, ac.signal)).toEqual([]);
+
+    const events: string[] = [];
+    const receivedSignals: AbortSignal[] = [];
+    const gate = createDeferred();
+    const syncErr = new Error("stop sync fail");
+    const asyncErr = new Error("stop async fail");
+
+    const runPromise = runAsyncStopHooks(
+      [
+        (sig) => {
+          receivedSignals.push(sig);
+          events.push("hook-0");
+        },
+        (sig) => {
+          receivedSignals.push(sig);
+          events.push("hook-1-throw");
+          throw syncErr;
+        },
+        async (sig) => {
+          receivedSignals.push(sig);
+          events.push("hook-2-start");
+          await gate.promise;
+          events.push("hook-2-throw");
+          throw asyncErr;
+        },
+      ],
+      unit,
+      ac.signal,
+    );
+
+    await Promise.resolve();
+    expect(events).toEqual(["hook-2-start"]);
+
+    gate.resolve();
+    const failures = await runPromise;
+
+    expect(events).toEqual([
+      "hook-2-start",
+      "hook-2-throw",
+      "hook-1-throw",
+      "hook-0",
+    ]);
+    expect(receivedSignals).toEqual([ac.signal, ac.signal, ac.signal]);
+    expect(failures).toEqual([
+      {
+        stage: "stop",
+        pluginId: "core",
+        unitKind: "run",
+        runName: "worker",
+        unitLabel: 'boot.run "worker" (plugin "core")',
+        hookIndex: 2,
+        error: asyncErr,
+      },
+      {
+        stage: "stop",
+        pluginId: "core",
+        unitKind: "run",
+        runName: "worker",
+        unitLabel: 'boot.run "worker" (plugin "core")',
+        hookIndex: 1,
+        error: syncErr,
+      },
+    ]);
   });
 
   test("runAsyncDisposeHooks runs hooks sequentially in LIFO order and collects attributed failures", async () => {

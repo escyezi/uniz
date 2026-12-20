@@ -52,6 +52,15 @@ describe("layer1 errors", () => {
       error: new Error("d1"),
     };
     const rawFailures: DisposeFailure[] = [
+      {
+        stage: "stop",
+        pluginId: "core",
+        unitKind: "provide",
+        serviceId: "core:http",
+        unitLabel: 'service "core:http" (plugin "core")',
+        hookIndex: 2,
+        error: "stop-fail",
+      },
       firstFailure,
       {
         stage: "static",
@@ -85,6 +94,15 @@ describe("layer1 errors", () => {
       expect(withFailures.details?.operation).toBe("boot()");
       expect(withFailures.details?.failures).toEqual([
         {
+          stage: "stop",
+          pluginId: "core",
+          unitKind: "provide",
+          serviceId: "core:http",
+          unitLabel: 'service "core:http" (plugin "core")',
+          hookIndex: 2,
+          error: "stop-fail",
+        },
+        {
           stage: "dynamic",
           pluginId: "dyn",
           hookIndex: 1,
@@ -104,7 +122,15 @@ describe("layer1 errors", () => {
       expect(Object.isFrozen(withFailures.details?.failures)).toBe(true);
       expect(Object.isFrozen(withFailures.details?.failures[0])).toBe(true);
       expect(Object.isFrozen(withFailures.details?.failures[1])).toBe(true);
+      expect(Object.isFrozen(withFailures.details?.failures[2])).toBe(true);
     }
+
+    const startAborted = new ZeroError("START_ABORTED", "aborted", {
+      details: { reason: "shutdown" },
+    });
+    expect(startAborted.is("START_ABORTED")).toBe(true);
+    expect(startAborted.details).toEqual({ reason: "shutdown" });
+    expect(Object.isFrozen(startAborted.details)).toBe(true);
 
     const emptyFailures = new ZeroError("DISPOSE_FAILED", "empty", {
       details: { operation: "shutdown()", failures: [] },
@@ -174,6 +200,17 @@ describe("layer1 errors", () => {
         error: new Error("boom"),
       }),
     ).toBe('dynamic plugin "greeter" hook[2]: boom');
+    expect(
+      formatDisposeFailure({
+        stage: "stop",
+        pluginId: "core",
+        unitKind: "run",
+        runName: "worker",
+        unitLabel: 'boot.run "worker" (plugin "core")',
+        hookIndex: 1,
+        error: nullProto,
+      }),
+    ).toBe('boot.run "worker" (plugin "core") onStop[1]: [unprintable error]');
     expect(
       formatDisposeFailure({
         stage: "static",

@@ -1,6 +1,6 @@
 # Step 2 Review 记录：`src/layer2/pipeline/` 深度审查
 
-所属总体计划：[README.md](./README.md)  
+所属总体计划：[PLAN.md](./PLAN.md)  
 对应设计计划：[step2-pipeline.md](./step2-pipeline.md)  
 审查基线：`feature-zero-layer2` 分支当前暂存态（Step 2 方案 A 实施完成）  
 日期：2026-12-18  
@@ -14,7 +14,7 @@
 - 生产代码：[packages/zero/src/layer2/pipeline/](../../../packages/zero/src/layer2/pipeline/)（`errors.ts`、`pipeline.ts`、`definition.ts`、`index.ts`）、[packages/zero/src/layer2/index.ts](../../../packages/zero/src/layer2/index.ts)、[packages/zero/src/layer2/README.md](../../../packages/zero/src/layer2/README.md)
 - 架构与边界门禁：[packages/zero/package.json](../../../packages/zero/package.json)、[packages/zero/sheriff.config.ts](../../../packages/zero/sheriff.config.ts)、[packages/zero/test/boundary/zero_dependencies_test.ts](../../../packages/zero/test/boundary/zero_dependencies_test.ts)
 - 单元测试：[packages/zero/test/layer2/pipeline_test.ts](../../../packages/zero/test/layer2/pipeline_test.ts)
-- 设计文档：[doc/plan/zero-layer2/README.md](./README.md)、[doc/plan/zero-layer2/step2-pipeline.md](./step2-pipeline.md)
+- 设计文档：[doc/plan/zero-layer2/PLAN.md](./PLAN.md)、[doc/plan/zero-layer2/step2-pipeline.md](./step2-pipeline.md)
 
 ### 1.2 审查基线与修复后验收对比
 | 检查项 | 命令 / 选项 | 审查前基线 | 修复后验收 |

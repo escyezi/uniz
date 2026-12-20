@@ -150,7 +150,7 @@ describe("layer1 deterministic async interleaving", () => {
         throw error;
       }, "CONTEXT_REVOKED");
     }
-    expect(host.phase()).toBe("running");
+    expect(host.phase()).toBe("booted");
     await host.shutdown();
   });
 
@@ -408,7 +408,7 @@ describe("layer1 deterministic async interleaving", () => {
     await probeBootingHost(host, service, dynamic);
     gate.resolve();
     await bootPromise;
-    expect(host.phase()).toBe("running");
+    expect(host.phase()).toBe("booted");
     expect(host.use(service)).toBe("ready");
     host.mount(dynamic);
     expect(host.mountedPlugins()).toEqual([dynamic]);
@@ -473,7 +473,7 @@ describe("layer1 deterministic async interleaving", () => {
       "INVALID_PHASE",
     );
     await bootPromise;
-    expect(host.phase()).toBe("running");
+    expect(host.phase()).toBe("booted");
     expect(host.use(service)).toBe("value");
     host.mount(dynamic);
 
@@ -825,9 +825,138 @@ describe("layer1 deterministic async interleaving", () => {
           }, "ASYNC_NOT_SUPPORTED");
           expect(host.mountedPlugins()).toEqual([]);
         }
-        expect(host.phase()).toBe("running");
+        expect(host.phase()).toBe("booted");
         await host.shutdown();
       }
     }
+  });
+
+  test("interleaves start() with concurrent shutdown() across async gates, sync microtask gaps, and dirty rollback without unhandled rejections", async () => {
+    // 1. Concurrent probes and shutdown() interruption while async onStart is suspended.
+    const svc = defineService<string>("async:start-interleave");
+    const dynamic = defineDynamicPlugin("start-interleave-dyn", () => {});
+    const hookGate = createDeferred();
+    const stopGate = createDeferred();
+    const events: string[] = [];
+    const host = createHost();
+
+    await host.boot([
+      defineStaticPlugin("core", (boot) => {
+        boot.provide(svc, {
+          create: (ctx) => {
+            ctx.onStart(async (signal) => {
+              events.push("start:u1:enter");
+              await hookGate.promise;
+              events.push(`start:u1:exit:aborted=${signal.aborted}`);
+            });
+            ctx.onStop(async (signal) => {
+              events.push(`stop:u1:enter:aborted=${signal.aborted}`);
+              await stopGate.promise;
+              events.push("stop:u1:exit");
+            });
+            ctx.onDispose(() => {
+              events.push("dispose:u1");
+            });
+            return "live";
+          },
+        });
+        boot.run("u2", {
+          deps: { svc },
+          execute: (ctx) => {
+            ctx.onStart(() => {
+              events.push("start:u2:must-not-run");
+            });
+          },
+        });
+      }),
+    ]);
+
+    const startP = host.start();
+    expect(host.phase()).toBe("starting");
+    expect(host.use(svc)).toBe("live");
+    expectZeroError(() => host.mount(dynamic), "INVALID_PHASE");
+    await expectRejectZeroErrorNoSyncThrow(() => host.start(), "INVALID_PHASE");
+
+    const stopAc = new AbortController();
+    const shutdownP1 = host.shutdown({ signal: stopAc.signal });
+    const shutdownP2 = host.shutdown();
+    expect(shutdownP2).toBe(shutdownP1);
+    expect(host.phase()).toBe("shutting_down");
+    expectZeroError(() => host.use(svc), "INVALID_PHASE");
+
+    hookGate.resolve();
+    await flushMicrotasks(6);
+    expect(events).toEqual([
+      "start:u1:enter",
+      "start:u1:exit:aborted=true",
+      "stop:u1:enter:aborted=false",
+    ]);
+
+    stopAc.abort();
+    stopGate.resolve();
+    const startErr = await expectRejectCode(startP, "START_ABORTED");
+    expect(startErr.details).toEqual({ reason: "shutdown" });
+    await Promise.all([shutdownP1, shutdownP2]);
+    expect(events).toEqual([
+      "start:u1:enter",
+      "start:u1:exit:aborted=true",
+      "stop:u1:enter:aborted=false",
+      "stop:u1:exit",
+      "dispose:u1",
+    ]);
+    expect(host.phase()).toBe("stopped");
+
+    // 2. Microtask-gap shutdown right after synchronous onStart finishes (before "running").
+    const syncHost = createHost();
+    const syncEvents: string[] = [];
+    await syncHost.boot([
+      defineStaticPlugin("sync", (boot) => {
+        boot.run("u", {
+          execute: (ctx) => {
+            ctx.onStart(() => {
+              syncEvents.push("start");
+            });
+            ctx.onStop(() => {
+              syncEvents.push("stop");
+            });
+          },
+        });
+      }),
+    ]);
+    const syncStartP = syncHost.start();
+    expect(syncHost.phase()).toBe("starting");
+    const syncShutdownP = syncHost.shutdown();
+    expect(syncHost.phase()).toBe("shutting_down");
+    await expectRejectCode(syncStartP, "START_ABORTED");
+    await syncShutdownP;
+    expect(syncEvents).toEqual(["start", "stop"]);
+    expect(syncHost.phase()).toBe("stopped");
+
+    // 3. Dirty start() rollback with zero shutdown() callers leaves zero unhandled rejections.
+    const dirtyHost = createHost();
+    await dirtyHost.boot([
+      defineStaticPlugin("dirty", (boot) => {
+        boot.run("u", {
+          execute: (ctx) => {
+            ctx.onStart(async () => {
+              await Promise.resolve();
+              throw new Error("start boom");
+            });
+            ctx.onStop(async () => {
+              await Promise.resolve();
+              throw new Error("stop boom");
+            });
+            ctx.onDispose(() => {
+              throw new Error("dispose boom");
+            });
+          },
+        });
+      }),
+    ]);
+    const rbErr = await expectRejectCode(dirtyHost.start(), "ROLLBACK_FAILED");
+    expect(rbErr.details?.operation).toBe("start()");
+    expect(rbErr.details?.failures.length).toBe(2);
+    await flushMicrotasks(8);
+    expect(dirtyHost.phase()).toBe("stopped");
   });
 });

@@ -77,6 +77,7 @@ describe("layer1 black-box state machine model verification", () => {
       expect(telemetry.invariantChecks).toBeGreaterThan(totalRuns * 8);
 
       expect(telemetry.phasesObserved.created).toBeGreaterThan(0);
+      expect(telemetry.phasesObserved.booted).toBeGreaterThan(0);
       expect(telemetry.phasesObserved.running).toBeGreaterThan(0);
       expect(telemetry.phasesObserved.stopped).toBeGreaterThan(0);
 
@@ -84,6 +85,7 @@ describe("layer1 black-box state machine model verification", () => {
         "boot_valid",
         "boot_preflight_fail",
         "boot_exec_fail",
+        "start",
         "mount_single",
         "mount_all",
         "unmount",
@@ -115,10 +117,13 @@ describe("layer1 black-box state machine model verification", () => {
     });
 
     expect(telemetry.runs).toBe(totalRuns);
+    expect(telemetry.phasesObserved.starting).toBeGreaterThan(0);
     expect(telemetry.inCallbackProbes.concurrent_boot ?? 0).toBeGreaterThan(0);
     expect(
       telemetry.inCallbackProbes.concurrent_boot_rollback ?? 0,
     ).toBeGreaterThan(0);
+    expect(telemetry.inCallbackProbes.concurrent_start ?? 0).toBeGreaterThan(0);
+    expect(telemetry.inCallbackProbes.shutdown_stop ?? 0).toBeGreaterThan(0);
     expect(telemetry.inCallbackProbes.concurrent_shutdown ?? 0).toBeGreaterThan(
       0,
     );

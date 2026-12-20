@@ -32,9 +32,24 @@ export interface DisposeScope {
 }
 
 /**
+ * Async or sync runtime lifecycle callback registered via `BootContext.onStart` or `BootContext.onStop`.
+ * Receives an `AbortSignal` that aborts when startup is cancelled/interrupted by `host.shutdown()`
+ * or when a caller supplies a cancellation/timeout signal to `host.start({ signal })` / `host.shutdown({ signal })`.
+ */
+export type LifecycleHook = (signal: AbortSignal) => void | Promise<void>;
+
+/**
  * Execution-scoped handle passed to static `provide` (`create`) and `run` (`execute`) callbacks.
  * Static dependencies are declared upfront via `deps` / `optDeps` and exposed as frozen readonly
- * snapshots on `ctx.deps` and `ctx.optDeps`; `onDispose` is revoked once the owning callback settles.
+ * snapshots on `ctx.deps` and `ctx.optDeps`.
+ *
+ * Host lifecycle forms three nested layers:
+ * 1. Outer (`boot` <-> `onDispose`): static resource creation/teardown & `DisposeScope` registrations.
+ * 2. Middle (`mount` <-> dynamic `onDispose`): synchronous dynamic plugin hot-plugging.
+ * 3. Inner (`onStart` <-> `onStop`): active runtime activation (ingress/workers) & graceful draining.
+ *
+ * All hook registration methods (`onStart`, `onStop`, `onDispose`) are revoked once the owning
+ * `create` / `execute` callback settles.
  */
 export interface BootContext<
   TDeps = EmptyDeps,
@@ -47,11 +62,66 @@ export interface BootContext<
   readonly optDeps: TOptDeps;
 
   /**
-   * Registers a teardown callback executed on shutdown or failed boot rollback.
-   * Runs in strict reverse topological order across boot units and LIFO order within each unit,
-   * ensuring downstream resources dispose before upstream dependencies.
+   * Registers an activation callback executed during `host.start()`, **after** static `boot()`
+   * and initial dynamic plugin `mountAll()` have completed.
    *
-   * @throws {Error} When `ctx` has been revoked.
+   * Runs sequentially in static topological order across boot units and FIFO order within each unit.
+   *
+   * Use `onStart` for opening external ingress (HTTP/WebSocket/bot listeners), starting background
+   * schedulers/workers, or activating runtime loops that require dynamic plugins to be mounted first.
+   * Pair active runtime shutdown with `onStop` (not `onDispose`).
+   *
+   * @throws {Error} When `ctx` has been revoked or `hook` is not a function.
+   */
+  onStart(hook: LifecycleHook): void;
+
+  /**
+   * Registers a graceful stop/drain callback executed during `host.shutdown()` (or `host.start()`
+   * failure rollback), **only if `host.start()` was entered** for this unit.
+   *
+   * Runs sequentially in strict reverse topological order across entered boot units and LIFO order
+   * within each unit — **before** dynamic plugins unmount and **before** static `onDispose` runs.
+   *
+   * Use `onStop` to close ingress, stop producing new work, and drain in-flight requests/tasks while
+   * dynamic plugins (commands, tools, pipelines, event listeners) and foundational static resources
+   * (databases, stores) are still alive (capture service references during `boot`/`mount` rather than
+   * calling `host.use()` per request, since `host.use()` rejects once `"shutting_down"` begins).
+   *
+   * Because `onStop` also executes when this unit's own `onStart` fails or is aborted mid-way,
+   * hooks should tolerate partially initialized state (e.g. guard handles before closing).
+   * An already-aborted `signal` passed to `host.shutdown({ signal })` never skips `onStop`; it only
+   * informs the hook to finish immediately without waiting for slow draining.
+   *
+   * **Difference from `onDispose`**:
+   * - `onStop` runs **before** dynamic plugin unmount and does **not** run on `boot()` failure rollback
+   *   or when `host.shutdown()` is called from `"booted"` without `host.start()`.
+   * - Do **not** release foundational resources created in `create()`/`execute()` (such as DB pools
+   *   or file handles) in `onStop`; release those in `onDispose` instead to avoid leaks when `boot()`
+   *   rolls back or `start()` is never called.
+   *
+   * @throws {Error} When `ctx` has been revoked or `hook` is not a function.
+   */
+  onStop(hook: LifecycleHook): void;
+
+  /**
+   * Registers a static resource teardown callback executed on failed `boot()` rollback or during
+   * the **final stage** of `host.shutdown()`, **after** all `onStop` hooks complete and all dynamic
+   * plugins have been unmounted.
+   *
+   * Runs sequentially in strict reverse topological order across boot units and LIFO order within
+   * each unit, ensuring downstream resources dispose before upstream dependencies.
+   *
+   * Use `onDispose` for releasing foundational resources opened during `create()`/`execute()`
+   * (database pools, storage engines, file handles) and for `DisposeScope`-based static registrations
+   * (`ScopedMap`, `ScopedList`, `Pipeline`, `EventBus`).
+   *
+   * **Difference from `onStop`**:
+   * - `onDispose` runs **after** dynamic plugins are already unmounted, and **always** runs on
+   *   `boot()` rollback or `shutdown()` from `"booted"` even if `host.start()` was never called.
+   * - Do **not** put active ingress shutdown or in-flight request draining that depends on dynamic
+   *   plugins in `onDispose`; use `onStop` instead.
+   *
+   * @throws {Error} When `ctx` has been revoked or `hook` is not a function.
    */
   onDispose(hook: () => void | Promise<void>): void;
 }

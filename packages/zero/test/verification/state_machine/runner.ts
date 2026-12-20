@@ -27,6 +27,7 @@ import {
   flushMicrotasks,
   type GraphUnitSpec,
   HostOracle,
+  isActiveQuiescentPhase,
   PHASE_RANK,
   probeRevokedContext,
   type Rng,
@@ -608,6 +609,7 @@ export async function runStateMachineEpisode(
               }
               for (const [label, asyncOp] of [
                 ["boot()", () => host.boot([])],
+                ["start()", () => host.start()],
                 ["shutdown()", () => host.shutdown()],
               ] as const) {
                 const asyncP = callAsyncNeverSyncThrow(
@@ -727,7 +729,7 @@ export async function runStateMachineEpisode(
     bumpCounter(telemetry.actionsExecuted, "mount_single");
     oracle.log(`ACTION mount_single (phase=${oracle.phase})`);
 
-    if (oracle.phase !== "running") {
+    if (!isActiveQuiescentPhase(oracle.phase)) {
       try {
         host.mount(dummyDyn);
         oracle.fail(
@@ -1004,7 +1006,7 @@ export async function runStateMachineEpisode(
     bumpCounter(telemetry.actionsExecuted, "mount_all");
     oracle.log(`ACTION mount_all (phase=${oracle.phase})`);
 
-    if (oracle.phase !== "running") {
+    if (!isActiveQuiescentPhase(oracle.phase)) {
       try {
         host.mountAll([]);
         oracle.fail(
@@ -1239,7 +1241,7 @@ export async function runStateMachineEpisode(
     bumpCounter(telemetry.actionsExecuted, "unmount");
     oracle.log(`ACTION unmount (phase=${oracle.phase})`);
 
-    if (oracle.phase !== "running") {
+    if (!isActiveQuiescentPhase(oracle.phase)) {
       try {
         host.unmount(dummyDyn);
         oracle.fail(
@@ -1405,8 +1407,9 @@ export async function runStateMachineEpisode(
     if (svcChoice === 0) {
       // Invalid service argument
       const bad = rng.pick<unknown>([null, undefined, defineService(" bad ")]);
-      const expectedCode: ZeroErrorCode =
-        oracle.phase === "running" ? "INVALID_ARGUMENT" : "INVALID_PHASE";
+      const expectedCode: ZeroErrorCode = isActiveQuiescentPhase(oracle.phase)
+        ? "INVALID_ARGUMENT"
+        : "INVALID_PHASE";
       try {
         host.use(bad as ServiceDefinition<unknown>);
         oracle.fail("BINDINGS_EXACT_AND_GATED", "use(bad) did not throw");
@@ -1423,7 +1426,7 @@ export async function runStateMachineEpisode(
           ? rng.pick(pool.forgedSameIdServices)
           : rng.pick(pool.allServices);
 
-    if (oracle.phase !== "running") {
+    if (!isActiveQuiescentPhase(oracle.phase)) {
       try {
         host.use(svc as ServiceDefinition<unknown>);
         oracle.fail("BINDINGS_EXACT_AND_GATED", "use() outside running ok");
@@ -1480,6 +1483,169 @@ export async function runStateMachineEpisode(
     probeRevokedContext(entry, pool.publicServices[0]!, oracle, telemetry);
   };
 
+  // Helper: START (booted -> starting -> running, or pre-aborted rollback to stopped, or INVALID_PHASE)
+  const actionStart = async (): Promise<void> => {
+    bumpCounter(telemetry.actionsExecuted, "start");
+    oracle.log(`ACTION start (phase=${oracle.phase})`);
+
+    if (oracle.phase !== "booted") {
+      const p = callAsyncNeverSyncThrow(
+        () => host.start(),
+        `start(${oracle.phase})`,
+        oracle,
+      );
+      try {
+        await p;
+        oracle.fail(
+          "PHASE_MONOTONIC",
+          `start() unexpectedly resolved in phase "${oracle.phase}"`,
+        );
+      } catch (err) {
+        assertZeroError(
+          err,
+          "INVALID_PHASE",
+          oracle,
+          telemetry,
+          `start(${oracle.phase})`,
+        );
+      }
+      return;
+    }
+
+    const subRoll = rng.int(0, 9);
+    if (subRoll === 0) {
+      // Invalid start options must reject INVALID_ARGUMENT with zero side effects.
+      const forged = Object.create(AbortSignal.prototype, {
+        aborted: { value: false },
+      });
+      const badOpts = rng.pick<unknown>([
+        null,
+        [],
+        "bad",
+        { signal: 123 },
+        { signal: forged },
+      ]);
+      const p = callAsyncNeverSyncThrow(
+        () => host.start(badOpts as never),
+        "start(invalid)",
+        oracle,
+      );
+      try {
+        await p;
+        oracle.fail("PHASE_MONOTONIC", "start(invalid) unexpectedly resolved");
+      } catch (err) {
+        assertZeroError(
+          err,
+          "INVALID_ARGUMENT",
+          oracle,
+          telemetry,
+          "start(invalid)",
+        );
+      }
+      return;
+    }
+
+    if (subRoll === 1) {
+      // Pre-aborted options.signal -> 0 onStop units entered, rolls back dynamic + static to stopped!
+      const expectedHookOrder: string[] = [];
+      const expectedRollbackErrors: ExpectedErrorMatcher[] = [];
+      for (let i = oracle.mounted.length - 1; i >= 0; i--) {
+        const m = oracle.mounted[i]!;
+        oracle.markHooksExpectedDisposed(m.hookIds);
+        expectedRollbackErrors.push(...m.expectedDisposeErrors);
+        for (let h = m.hookIds.length - 1; h >= 0; h--) {
+          const hId = m.hookIds[h]!;
+          const meta = oracle.hooksById.get(hId)!;
+          for (let d = 0; d < meta.expectedRuns; d++) {
+            expectedHookOrder.push(hId);
+          }
+        }
+      }
+      oracle.markHooksExpectedDisposed(oracle.staticHookStack);
+      for (let i = oracle.staticHookStack.length - 1; i >= 0; i--) {
+        const hId = oracle.staticHookStack[i]!;
+        const meta = oracle.hooksById.get(hId)!;
+        for (let d = 0; d < meta.expectedRuns; d++) {
+          expectedHookOrder.push(hId);
+        }
+      }
+      for (
+        let i = oracle.staticDisposeErrorsInRegOrder.length - 1;
+        i >= 0;
+        i--
+      ) {
+        expectedRollbackErrors.push(oracle.staticDisposeErrorsInRegOrder[i]!);
+      }
+
+      const timelineBefore = oracle.disposeTimeline.length;
+      oracle.phase = "shutting_down";
+      const p = callAsyncNeverSyncThrow(
+        () => host.start({ signal: AbortSignal.abort(`abort-${seed}`) }),
+        "start(pre-aborted)",
+        oracle,
+      );
+      try {
+        await p;
+        oracle.fail(
+          "PHASE_MONOTONIC",
+          "start(pre-aborted) unexpectedly resolved",
+        );
+      } catch (caught) {
+        if (oracle.fatalErrors.length > 0) {
+          throw oracle.fatalErrors[0]!;
+        }
+        assertRollbackErrorContract(
+          caught,
+          { kind: "zeroCode", code: "START_ABORTED" },
+          expectedRollbackErrors,
+          oracle,
+          telemetry,
+          "start(pre-aborted)",
+        );
+      }
+      oracle.clearStoppedState();
+      const actualSlice = oracle.disposeTimeline.slice(timelineBefore);
+      if (
+        actualSlice.length !== expectedHookOrder.length ||
+        actualSlice.some((v, idx) => v !== expectedHookOrder[idx])
+      ) {
+        oracle.fail(
+          "DISPOSE_EXACT_ONCE_AND_ORDER",
+          `start(pre-aborted) rollback order mismatch`,
+        );
+      }
+      if (oracle.registryInstance && oracle.registryInstance.size !== 0) {
+        oracle.fail(
+          "DISPOSE_EXACT_ONCE_AND_ORDER",
+          `ScopedMap still had ${oracle.registryInstance.size} entries after start(pre-aborted)`,
+        );
+      }
+      await flushPendingProbes();
+      return;
+    }
+
+    // Normal start() -> booted -> starting -> running
+    const p = callAsyncNeverSyncThrow(() => host.start(), "start()", oracle);
+    await p;
+    if (oracle.fatalErrors.length > 0) {
+      throw oracle.fatalErrors[0]!;
+    }
+    if (
+      oracle.staticStartTimeline.length !==
+        oracle.staticStartHookExpectedOrder.length ||
+      oracle.staticStartTimeline.some(
+        (v, idx) => v !== oracle.staticStartHookExpectedOrder[idx],
+      )
+    ) {
+      oracle.fail(
+        "PHASE_MONOTONIC",
+        `onStart order mismatch: expected [${oracle.staticStartHookExpectedOrder.join(", ")}], got [${oracle.staticStartTimeline.join(", ")}]`,
+      );
+    }
+    oracle.phase = "running";
+    await flushPendingProbes();
+  };
+
   // Helper: SHUTDOWN (including concurrent duplicate calls)
   const actionShutdown = async (): Promise<void> => {
     bumpCounter(telemetry.actionsExecuted, "shutdown");
@@ -1512,10 +1678,25 @@ export async function runStateMachineEpisode(
       return;
     }
 
-    // Running -> shutting_down -> stopped
+    // Booted (2-stage) or Running (3-stage) -> shutting_down -> stopped
+    const fromRunning = oracle.phase === "running";
     const expectedHookOrder: string[] = [];
     const expectedShutdownErrors: ExpectedErrorMatcher[] = [];
-    // Phase 1: reverse mounted order, LIFO hooks per plugin
+    // Stage 1 (only when fromRunning): reverse static onStop stack
+    if (fromRunning) {
+      oracle.markHooksExpectedDisposed(oracle.staticStopHookStack);
+      for (let i = oracle.staticStopHookStack.length - 1; i >= 0; i--) {
+        const hId = oracle.staticStopHookStack[i]!;
+        const meta = oracle.hooksById.get(hId)!;
+        for (let d = 0; d < meta.expectedRuns; d++) {
+          expectedHookOrder.push(hId);
+        }
+      }
+      for (let i = oracle.staticStopErrorsInRegOrder.length - 1; i >= 0; i--) {
+        expectedShutdownErrors.push(oracle.staticStopErrorsInRegOrder[i]!);
+      }
+    }
+    // Stage 2: reverse mounted order, LIFO hooks per plugin
     for (let i = oracle.mounted.length - 1; i >= 0; i--) {
       const m = oracle.mounted[i]!;
       oracle.markHooksExpectedDisposed(m.hookIds);
@@ -1528,7 +1709,7 @@ export async function runStateMachineEpisode(
         }
       }
     }
-    // Phase 2: reverse static registration stack (= reverse topo + per-unit LIFO)
+    // Stage 3: reverse static registration stack (= reverse topo + per-unit LIFO)
     oracle.markHooksExpectedDisposed(oracle.staticHookStack);
     for (let i = oracle.staticHookStack.length - 1; i >= 0; i--) {
       const hId = oracle.staticHookStack[i]!;
@@ -1541,11 +1722,14 @@ export async function runStateMachineEpisode(
       expectedShutdownErrors.push(oracle.staticDisposeErrorsInRegOrder[i]!);
     }
 
+    const expectedSyncMountedDuringShutdown = fromRunning
+      ? oracle.mounted.map((m) => m.plugin)
+      : [];
     const timelineBefore = oracle.disposeTimeline.length;
     oracle.phase = "shutting_down";
     const p1 = callAsyncNeverSyncThrow(
       () => host.shutdown(),
-      "shutdown(running)#1",
+      "shutdown(active)#1",
       oracle,
     );
     oracle.inFlightShutdownPromise = p1;
@@ -1559,7 +1743,7 @@ export async function runStateMachineEpisode(
     }
     const p2 = callAsyncNeverSyncThrow(
       () => host.shutdown(),
-      "shutdown(running)#2",
+      "shutdown(active)#2",
       oracle,
     );
     if (p2 !== p1) {
@@ -1577,7 +1761,7 @@ export async function runStateMachineEpisode(
       "concurrent_shutdown",
       dummyDyn,
       pool.publicServices[0]!,
-      [],
+      expectedSyncMountedDuringShutdown,
     );
 
     let err1: unknown = "NO_ERR";
@@ -1669,34 +1853,46 @@ export async function runStateMachineEpisode(
         else if (r < 0.92) await actionMountSingle();
         else await actionShutdown();
       } else {
-        if (r < 0.55) await actionBoot("valid");
-        else if (r < 0.7) await actionBoot("preflight_fail");
-        else if (r < 0.82) await actionBoot("exec_fail");
+        if (r < 0.52) await actionBoot("valid");
+        else if (r < 0.67) await actionBoot("preflight_fail");
+        else if (r < 0.79) await actionBoot("exec_fail");
+        else if (r < 0.83) await actionStart();
         else if (r < 0.87) await actionMountSingle();
         else if (r < 0.91) await actionMountAll();
         else if (r < 0.94) await actionUnmount();
         else if (r < 0.97) actionReadService();
         else await actionShutdown();
       }
+    } else if (oracle.phase === "booted") {
+      const r = rng.next();
+      if (r < 0.24) await actionStart();
+      else if (r < 0.44) await actionMountSingle();
+      else if (r < 0.6) await actionMountAll();
+      else if (r < 0.74) await actionUnmount();
+      else if (r < 0.84) actionReadService();
+      else if (r < 0.9) actionProbeRevoked();
+      else if (r < 0.94) await actionBoot("valid");
+      else await actionShutdown();
     } else if (oracle.phase === "running") {
       const r = rng.next();
-      if (r < 0.28) await actionMountSingle();
-      else if (r < 0.48) await actionMountAll();
-      else if (r < 0.68) await actionUnmount();
-      else if (r < 0.78) actionReadService();
-      else if (r < 0.86) actionProbeRevoked();
-      else if (r < 0.91)
-        await actionBoot("valid"); // tests INVALID_PHASE in running
+      if (r < 0.26) await actionMountSingle();
+      else if (r < 0.44) await actionMountAll();
+      else if (r < 0.62) await actionUnmount();
+      else if (r < 0.74) actionReadService();
+      else if (r < 0.82) actionProbeRevoked();
+      else if (r < 0.87) await actionBoot("valid");
+      else if (r < 0.92) await actionStart();
       else await actionShutdown();
     } else {
       // stopped: verify idempotency and phase rejection across remaining actions
       const r = rng.next();
-      if (r < 0.22) await actionShutdown();
-      else if (r < 0.42) await actionBoot("valid");
-      else if (r < 0.56) await actionMountSingle();
-      else if (r < 0.68) await actionMountAll();
-      else if (r < 0.8) await actionUnmount();
-      else if (r < 0.9) actionReadService();
+      if (r < 0.2) await actionShutdown();
+      else if (r < 0.36) await actionBoot("valid");
+      else if (r < 0.5) await actionStart();
+      else if (r < 0.62) await actionMountSingle();
+      else if (r < 0.74) await actionMountAll();
+      else if (r < 0.84) await actionUnmount();
+      else if (r < 0.92) actionReadService();
       else actionProbeRevoked();
     }
 
@@ -1708,8 +1904,8 @@ export async function runStateMachineEpisode(
     }
   }
 
-  // Always cleanly shut down remaining running hosts at end of episode so full teardown is exercised!
-  if (oracle.phase === "running") {
+  // Always cleanly shut down remaining booted/running hosts at end of episode so full teardown is exercised!
+  if (isActiveQuiescentPhase(oracle.phase)) {
     await actionShutdown();
     assertAllInvariants(host, oracle, telemetry, pool.allServices);
   }
@@ -2090,7 +2286,7 @@ async function executeBootGraph(
   if (!injectExecFailure && rng.bool(0.12)) {
     const p = callAsyncNeverSyncThrow(() => host.boot([]), "boot([])", oracle);
     await p;
-    oracle.phase = "running";
+    oracle.phase = "booted";
     return;
   }
 
@@ -2519,6 +2715,47 @@ async function executeBootGraph(
             }
           }
 
+          // Register random onStart and onStop hooks (including passive drain units with 0 onStart) on clean boot graphs.
+          if (!injectExecFailure) {
+            const startCount = rng.bool(0.45) ? rng.int(1, 2) : 0;
+            for (let s = 0; s < startCount; s++) {
+              const sId = `st-start:${u.unitId}:h${s}:${nextId()}`;
+              const sAsync = rng.bool(0.35);
+              oracle.staticStartHookExpectedOrder.push(sId);
+              ctx.onStart(async () => {
+                if (sAsync) await Promise.resolve();
+                oracle.staticStartTimeline.push(sId);
+              });
+            }
+            const stopCount = rng.bool(0.45) ? rng.int(1, 2) : 0;
+            for (let s = 0; s < stopCount; s++) {
+              const stopId = `st-stop:${u.unitId}:h${s}:${nextId()}`;
+              const stopAsync = rng.bool(0.35);
+              const stopThrows = rng.bool(0.15);
+              const stopErrVal = stopThrows
+                ? pickThrownValue(rng, `stop:${u.unitId}`, telemetry)
+                : undefined;
+              oracle.registerHook({
+                hookId: stopId,
+                kind: "stop",
+                ownerId: u.pluginId,
+                unitId: u.unitId,
+                expectedRuns: 1,
+              });
+              if (stopThrows) {
+                oracle.staticStopErrorsInRegOrder.push({
+                  kind: "exact",
+                  value: stopErrVal,
+                });
+              }
+              ctx.onStop(async () => {
+                oracle.recordHookExecuted(stopId);
+                if (stopAsync) await Promise.resolve();
+                if (stopThrows) throw stopErrVal;
+              });
+            }
+          }
+
           // Sync microtask revocation check (verifies commit a8f97a3 permanently!)
           if (!u.isAsync && rng.bool(0.35)) {
             bumpCounter(telemetry.adversarialFeatures, "sync_microtask_revoke");
@@ -2692,7 +2929,7 @@ async function executeBootGraph(
     }
     oracle.registryService = pool.registrySvc;
     oracle.registryInstance = registryInstance;
-    oracle.phase = "running";
+    oracle.phase = "booted";
     return;
   }
 
@@ -2766,9 +3003,12 @@ export async function runConcurrentAsyncEpisode(
   const pool = createServicePool(seed);
   const dummyDyn = defineDynamicPlugin(`conc_dummy_${seed}`, () => {});
 
-  const failBoot = rng.bool(0.45);
+  const failBoot = rng.bool(0.35);
+  const interruptStart = !failBoot && rng.bool(0.5);
   const gate1: Deferred = createDeferred();
   const gate2: Deferred = createDeferred();
+  const startGate: Deferred = createDeferred();
+  const stopGate: Deferred = createDeferred();
   const rollbackGate: Deferred = createDeferred();
   const shutdownGate: Deferred = createDeferred();
 
@@ -2776,6 +3016,8 @@ export async function runConcurrentAsyncEpisode(
   const svcB = pool.publicServices[1]!;
 
   let rollbackHookStarted = false;
+  let startHookEntered = false;
+  let stopHookEntered = false;
   let shutdownHookStarted = false;
   const bootFailErr = pickThrownValue(rng, "conc-boot-fail", telemetry);
   const disposeErr = rng.bool(0.4)
@@ -2787,11 +3029,36 @@ export async function runConcurrentAsyncEpisode(
       create: async (ctx) => {
         oracle.revokedContexts.push({ kind: "boot_unit", ctx });
         oracle.registerHook({
+          hookId: "conc:a:stop",
+          kind: "stop",
+          ownerId: "conc_static",
+          unitId: "A",
+          expectedRuns: 1,
+        });
+        oracle.registerHook({
           hookId: "conc:a:h0",
           kind: "static",
           ownerId: "conc_static",
           unitId: "A",
           expectedRuns: 1,
+        });
+        ctx.onStart(async () => {
+          startHookEntered = true;
+          await startGate.promise;
+        });
+        ctx.onStop(async () => {
+          stopHookEntered = true;
+          oracle.recordHookExecuted("conc:a:stop");
+          runHostMatrixProbe(
+            host,
+            oracle,
+            telemetry,
+            "shutdown_stop",
+            dummyDyn,
+            svcA,
+            oracle.mounted.map((m) => m.plugin),
+          );
+          await stopGate.promise;
         });
         ctx.onDispose(async () => {
           oracle.recordHookExecuted("conc:a:h0");
@@ -2891,10 +3158,10 @@ export async function runConcurrentAsyncEpisode(
     return;
   }
 
-  // Boot succeeds -> mount dynamic plugin -> suspend shutdown on shutdownGate!
+  // Boot succeeds -> mount dynamic plugin -> enter start() suspended on startGate!
   await bootPromise;
   await Promise.all(oracle.pendingProbeAssertions.splice(0));
-  oracle.phase = "running";
+  oracle.phase = "booted";
   oracle.staticPluginIds.add("conc_static");
   oracle.bindings.set(svcA, {
     service: svcA,
@@ -2910,7 +3177,7 @@ export async function runConcurrentAsyncEpisode(
   });
   assertAllInvariants(host, oracle, telemetry, pool.allServices);
 
-  // Mount a dynamic plugin that also probes shutdown inside Phase 1
+  // Mount a dynamic plugin that also probes shutdown inside Stage 2 (dynamic unmount)
   const d1 = defineDynamicPlugin("conc_d1", (ctx) => {
     oracle.registerHook({
       hookId: "conc:d1:h0",
@@ -2940,21 +3207,82 @@ export async function runConcurrentAsyncEpisode(
     mutableRef: false,
   });
 
-  // Initiate shutdown -> Phase 1 completes sync, Phase 2 suspends on shutdownGate
-  oracle.phase = "shutting_down";
-  const s1 = callAsyncNeverSyncThrow(
-    () => host.shutdown(),
-    "conc:shutdown()#1",
+  // Start host -> suspended on startGate in "starting"
+  oracle.phase = "starting";
+  const startP = callAsyncNeverSyncThrow(
+    () => host.start(),
+    "conc:start()",
     oracle,
   );
-  oracle.inFlightShutdownPromise = s1;
-
   await flushMicrotasks();
+  if (!startHookEntered) {
+    oracle.fail("PHASE_MONOTONIC", "Expected async onStart hook to enter");
+  }
+  runHostMatrixProbe(
+    host,
+    oracle,
+    telemetry,
+    "concurrent_start",
+    dummyDyn,
+    svcA,
+    [d1],
+  );
+
+  let s1: Promise<void>;
+  let s2: Promise<void>;
+  if (interruptStart) {
+    // Interrupt starting with host.shutdown()!
+    oracle.phase = "shutting_down";
+    s1 = callAsyncNeverSyncThrow(
+      () => host.shutdown(),
+      "conc:shutdown(starting)#1",
+      oracle,
+    );
+    oracle.inFlightShutdownPromise = s1;
+    s2 = host.shutdown();
+    if (s2 !== s1) {
+      oracle.fail(
+        "PHASE_MONOTONIC",
+        "Concurrent shutdown() during starting interruption did not share Promise",
+      );
+    }
+    startGate.resolve();
+  } else {
+    startGate.resolve();
+    await startP;
+    await Promise.all(oracle.pendingProbeAssertions.splice(0));
+    oracle.phase = "running";
+    assertAllInvariants(host, oracle, telemetry, pool.allServices);
+
+    oracle.phase = "shutting_down";
+    s1 = callAsyncNeverSyncThrow(
+      () => host.shutdown(),
+      "conc:shutdown(running)#1",
+      oracle,
+    );
+    oracle.inFlightShutdownPromise = s1;
+    s2 = host.shutdown();
+    if (s2 !== s1) {
+      oracle.fail(
+        "PHASE_MONOTONIC",
+        "Concurrent external shutdown() during running did not share Promise",
+      );
+    }
+  }
+
+  // Wait for Stage 1 (onStop) to enter and suspend on stopGate
+  await flushMicrotasks(6);
+  if (!stopHookEntered) {
+    oracle.fail("PHASE_MONOTONIC", "Expected static onStop hook to enter");
+  }
+  stopGate.resolve();
+
+  await flushMicrotasks(6);
   if (!shutdownHookStarted) {
     oracle.fail("PHASE_MONOTONIC", "Expected static shutdown hook to start");
   }
 
-  // External concurrent probes while Phase 2 is suspended!
+  // External concurrent probes while Stage 3 is suspended!
   runHostMatrixProbe(
     host,
     oracle,
@@ -2964,32 +3292,43 @@ export async function runConcurrentAsyncEpisode(
     svcA,
     [],
   );
-  const s2 = host.shutdown();
-  if (s2 !== s1) {
+  const s3 = host.shutdown();
+  if (s3 !== s1) {
     oracle.fail(
       "PHASE_MONOTONIC",
-      "Concurrent external shutdown() during Phase 2 did not share Promise",
+      "Concurrent external shutdown() during Stage 3 did not share Promise",
     );
   }
 
-  // Release shutdownGate -> verify both Promises settle identically
+  // Release shutdownGate -> verify all Promises settle identically
+  const startCheck = interruptStart
+    ? startP.then(
+        () => {
+          oracle.fail(
+            "PHASE_MONOTONIC",
+            "Interrupted start() unexpectedly resolved",
+          );
+        },
+        (err) => {
+          assertZeroError(
+            err,
+            "START_ABORTED",
+            oracle,
+            telemetry,
+            "conc:start(interrupted)",
+          );
+        },
+      )
+    : Promise.resolve();
   shutdownGate.resolve();
   if (disposeErr !== undefined) {
-    let e1: unknown;
-    let e2: unknown;
-    try {
-      await s1;
-      oracle.fail("ERROR_AGGREGATION_CONTRACT", "Expected DISPOSE_FAILED");
-    } catch (e) {
-      e1 = e;
-    }
-    try {
-      await s2;
-      oracle.fail("ERROR_AGGREGATION_CONTRACT", "Expected DISPOSE_FAILED");
-    } catch (e) {
-      e2 = e;
-    }
-    if (!Object.is(e1, e2)) {
+    const caught = await Promise.all([
+      s1.catch((e: unknown) => e),
+      s2.catch((e: unknown) => e),
+      s3.catch((e: unknown) => e),
+    ]);
+    const [e1, e2, e3] = caught;
+    if (!Object.is(e1, e2) || !Object.is(e1, e3)) {
       oracle.fail(
         "ERROR_AGGREGATION_CONTRACT",
         "Concurrent shutdown rejections diverged",
@@ -3003,10 +3342,11 @@ export async function runConcurrentAsyncEpisode(
       "conc:shutdown()",
     );
   } else {
-    await Promise.all([s1, s2]);
+    await Promise.all([s1, s2, s3]);
   }
+  await startCheck;
 
-  oracle.markHooksExpectedDisposed(["conc:d1:h0", "conc:a:h0"]);
+  oracle.markHooksExpectedDisposed(["conc:a:stop", "conc:d1:h0", "conc:a:h0"]);
   oracle.clearStoppedState();
   await Promise.all(oracle.pendingProbeAssertions.splice(0));
   assertAllInvariants(host, oracle, telemetry, pool.allServices);
@@ -3071,7 +3411,7 @@ export async function runEdgeTimingEpisode(
       gate.resolve();
     }
     await p1;
-    if (host.phase() !== "running" || host.use(svc) !== "ok") {
+    if (host.phase() !== "booted" || host.use(svc) !== "ok") {
       oracle.fail(
         "PHASE_MONOTONIC",
         "First boot corrupted by rejected second boot",
@@ -3387,7 +3727,7 @@ export async function runEdgeTimingEpisode(
         `Preflight getter re-entrancy (mode=${attackMode}) was NOT rejected with REENTRANT_OPERATION!`,
       );
     }
-    if (p1MountCalls !== 1 || host.phase() !== "running") {
+    if (p1MountCalls !== 1 || host.phase() !== "booted") {
       oracle.fail(
         "ID_SPACE_CONSISTENCY",
         `Preflight getter corrupted mountAll: p1MountCalls=${p1MountCalls}, phase=${host.phase()}`,
@@ -3429,7 +3769,7 @@ export async function runEdgeTimingEpisode(
     svcArmed = true;
     const val = host.use(hostileSvc);
     svcArmed = false;
-    if (val !== "safe-val" || host.phase() !== "running") {
+    if (val !== "safe-val" || host.phase() !== "booted") {
       oracle.fail(
         "PHASE_MONOTONIC",
         `host.use() getter triggered shutdown! phase=${host.phase()}`,
@@ -3469,7 +3809,7 @@ export async function runEdgeTimingEpisode(
     });
     host.mountAll(hostileArray);
     await Promise.all(oracle.pendingProbeAssertions.splice(0));
-    if (!arrayGetterRejected || host.phase() !== "running") {
+    if (!arrayGetterRejected || host.phase() !== "booted") {
       oracle.fail(
         "PHASE_MONOTONIC",
         "mountAll array element getter re-entrancy was not blocked!",

@@ -9,6 +9,7 @@ import {
 } from "../../src/layer0/service.ts";
 import { createDynamicRuntime } from "../../src/layer1/dynamic_runtime.ts";
 import { ZeroError } from "../../src/layer1/errors.ts";
+import type { HostEvent } from "../../src/layer1/observer.ts";
 import { createServiceRegistry } from "../../src/layer1/registry.ts";
 import { expectZeroError } from "./test_helpers.ts";
 
@@ -337,5 +338,30 @@ describe("layer1 dynamic runtime", () => {
     expectZeroError(() => runtime.unmount(probe), "INVALID_PHASE");
     expect(runtime.dispose()).toEqual([]);
     expect(runtime.phase()).toBe("disposed");
+
+    // dispose("rollback") propagates reason="rollback" to unmount events.
+    const rbEvents: HostEvent[] = [];
+    const rbRuntime = createDynamicRuntime(
+      createFrozenRegistry(),
+      undefined,
+      (event) => rbEvents.push(event),
+    );
+    rbRuntime.mount(defineDynamicPlugin("rb-dyn", () => {}));
+    rbEvents.length = 0;
+    expect(rbRuntime.dispose("rollback")).toEqual([]);
+    expect(rbEvents).toEqual([
+      {
+        type: "dynamic:unmount:start",
+        pluginId: "rb-dyn",
+        reason: "rollback",
+        hookCount: 0,
+      },
+      {
+        type: "dynamic:unmount:end",
+        pluginId: "rb-dyn",
+        reason: "rollback",
+        failures: [],
+      },
+    ]);
   });
 });

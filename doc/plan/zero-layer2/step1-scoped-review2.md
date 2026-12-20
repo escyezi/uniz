@@ -1,6 +1,6 @@
 # Step 1 Review 2 记录：`src/layer2/scoped/` 二次审查与架构收敛
 
-所属总体计划：[README.md](./README.md)  
+所属总体计划：[PLAN.md](./PLAN.md)  
 对应设计计划：[step1-scoped.md](./step1-scoped.md)  
 前序审查记录：[step1-scoped-review.md](./step1-scoped-review.md)  
 审查基线：`da17b5f` + `R-01` ~ `R-10` 工作区当前态  

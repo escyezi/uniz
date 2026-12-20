@@ -83,7 +83,7 @@ async function verifyStaticTopology(): Promise<void> {
     "private:create",
     "consumer:execute",
   ]);
-  assert.equal(host.phase(), "running");
+  assert.equal(host.phase(), "booted");
   assert.equal(host.use(config), "ready");
   assert.equal(host.use(privateService), "secret");
   assert.equal(host.tryUse(forgedPrivate), undefined);
@@ -216,7 +216,7 @@ async function verifyDynamicLifecycleAndRollback(): Promise<void> {
   assert.equal(host.unmount(b), true);
   assert.equal(host.unmount(a), true);
   assert.deepEqual(events, ["a:mount", "b:mount", "b:dispose", "a:dispose"]);
-  assert.equal(host.phase(), "running");
+  assert.equal(host.phase(), "booted");
   await host.shutdown();
 }
 
@@ -365,6 +365,67 @@ async function verifyDisposeFailureAggregation(): Promise<void> {
   await host.shutdown();
 }
 
+async function verifyStartStopAndAbortSignal(): Promise<void> {
+  const host = createHost();
+  const events: string[] = [];
+  const dbSvc = defineService<string>("runtime:db");
+  const ingressSvc = defineService<string>("runtime:ingress");
+
+  await host.boot([
+    defineStaticPlugin("core", (boot) => {
+      boot.provide(dbSvc, {
+        create: (ctx) => {
+          ctx.onDispose(() => {
+            events.push("dispose:db");
+          });
+          return "db";
+        },
+      });
+      boot.provide(ingressSvc, {
+        deps: { db: dbSvc },
+        create: (ctx) => {
+          ctx.onStart(async (signal) => {
+            assert.equal(signal.aborted, false);
+            await Promise.resolve();
+            events.push("start:ingress");
+          });
+          ctx.onStop(async (signal) => {
+            events.push(`stop:ingress:aborted=${signal.aborted}`);
+            await Promise.resolve();
+          });
+          return "ingress";
+        },
+      });
+    }),
+  ]);
+  assert.equal(host.phase(), "booted");
+
+  host.mount(
+    defineDynamicPlugin("dyn", (ctx) => {
+      events.push("mount:dyn");
+      ctx.onDispose(() => {
+        events.push("unmount:dyn");
+      });
+    }),
+  );
+
+  const startAc = new AbortController();
+  await host.start({ signal: startAc.signal });
+  assert.equal(host.phase(), "running");
+
+  const stopAc = new AbortController();
+  stopAc.abort();
+  await host.shutdown({ signal: stopAc.signal });
+  assert.equal(host.phase(), "stopped");
+  assert.deepEqual(events, [
+    "mount:dyn",
+    "start:ingress",
+    "stop:ingress:aborted=true",
+    "unmount:dyn",
+    "dispose:db",
+  ]);
+}
+
 async function main(): Promise<void> {
   await verifyStaticTopology();
   await verifyPrivateServiceIsolation();
@@ -372,6 +433,7 @@ async function main(): Promise<void> {
   await verifyConcurrentShutdown();
   await verifyRollbackFailureAggregation();
   await verifyDisposeFailureAggregation();
+  await verifyStartStopAndAbortSignal();
   console.log("Cross-runtime smoke verification passed.");
 }
 

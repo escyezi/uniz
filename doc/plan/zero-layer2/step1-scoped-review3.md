@@ -1,6 +1,6 @@
 # Step 1 Review 3 记录：`src/layer2/` 三次深度审查与收口
 
-所属总体计划：[README.md](./README.md)  
+所属总体计划：[PLAN.md](./PLAN.md)  
 对应设计计划：[step1-scoped.md](./step1-scoped.md)  
 前序审查记录：[step1-scoped-review.md](./step1-scoped-review.md) / [step1-scoped-review2.md](./step1-scoped-review2.md)  
 审查基线：`da17b5f` + `R-01` ~ `R-10` + `R2-01` ~ `R2-06` 工作区当前态  
@@ -15,7 +15,7 @@
 - 生产代码：[packages/zero/src/layer2/](../../../packages/zero/src/layer2/)（`index.ts`、`README.md`、`derived/{derived,index}.ts`、`scoped/{errors,validate,map,list,registry,index}.ts`）
 - 架构与边界门禁：[sheriff.config.ts](../../../packages/zero/sheriff.config.ts)、[zero_dependencies_test.ts](../../../packages/zero/test/boundary/zero_dependencies_test.ts)
 - 单元测试：[derived_test.ts](../../../packages/zero/test/layer2/derived_test.ts)、[scoped_test.ts](../../../packages/zero/test/layer2/scoped_test.ts)
-- 设计文档：[README.md](./README.md)、[step1-scoped.md](./step1-scoped.md)
+- 设计文档：[PLAN.md](./PLAN.md)、[step1-scoped.md](./step1-scoped.md)
 
 ### 1.2 审查前基线实跑
 | 检查项 | 命令 / 选项 | 审查前基线 | 修复后验收 |
@@ -148,6 +148,6 @@
 - [x] **R3-01**：先在 `derived_test.ts` 写失败类型/单测（Red：6 处类型报错）→ 移除 `derived.ts` 多源重载 `const S` → 验收转绿；
 - [x] **R3-02**：先在 `derived_test.ts` 写失败重入测试（Red：单源与多源版本环路均报 `Maximum call stack size exceeded.`）→ 在 `createVersionedDerived` 增加独立 `readingVersion` 守卫 → 验收转绿并确认 `project` 内合法读 `.version` 正常；
 - [x] **R3-03**：先在 `scoped_test.ts` 写失败测试（Red：原始值 `options` 抛底层 `TypeError`、非法首字段触发后续 getter）→ 修复 `errors.ts` / `validate.ts` / `registry.ts` → 验收转绿；
-- [x] **R3-04**：补齐 `DerivedValue.version` JSDoc `@throws`，更新 `packages/zero/src/layer2/README.md` 与 `doc/plan/zero-layer2/step1-scoped.md` / `README.md`；
+- [x] **R3-04**：补齐 `DerivedValue.version` JSDoc `@throws`，更新 `packages/zero/src/layer2/README.md` 与 `doc/plan/zero-layer2/step1-scoped.md` / `PLAN.md`；
 - [x] **R3-05**：补齐 `derived_test.ts` 单元素元组、多源级联与菱形依赖测试，清理 `scoped_test.ts` 4 条历史残留断言，抽取 `test/layer2/test_helpers.ts`；
 - [x] **终审验收**：复查全部变更路径复杂度与测试耦合度（零内部导入、零冗余状态），`bun run lint`、`bun run test`（143/143）、Layer 2 全 9 文件 100.00% Funcs / 100.00% Lines 及严格 `tsc` 探针全绿。

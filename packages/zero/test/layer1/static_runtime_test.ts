@@ -90,21 +90,27 @@ describe("layer1 static runtime", () => {
     bootGate.resolve();
     await bootPromise;
 
-    expect(runtime.phase()).toBe("active");
+    expect(runtime.phase()).toBe("booted");
     expect(runtime.hasPluginId("core")).toBe(true);
     expect(runtime.pluginIds()).toEqual(["core"]);
     expect(Object.isFrozen(runtime.pluginIds())).toBe(true);
     expect(registry.phase()).toBe("frozen");
     expect(registry.getRequired<string>(svc, "test")).toBe("ready");
 
-    // boot() in active rejects without disturbing active state.
+    // boot() in booted rejects without disturbing booted state.
     await expectRejectZeroErrorNoSyncThrow(
       () => runtime.boot([]),
       "INVALID_PHASE",
     );
-    expect(runtime.phase()).toBe("active");
+    expect(runtime.phase()).toBe("booted");
     expect(runtime.hasPluginId("core")).toBe(true);
     expect(registry.getRequired<string>(svc, "test")).toBe("ready");
+
+    // stop() in booted rejects with INVALID_PHASE (must enter start() first).
+    await expectRejectZeroErrorNoSyncThrow(
+      () => runtime.stop(new AbortController().signal, "shutdown"),
+      "INVALID_PHASE",
+    );
 
     const disposePromise = runtime.dispose();
     expect(runtime.phase()).toBe("disposing");
@@ -435,5 +441,166 @@ describe("layer1 static runtime", () => {
     expect(rt.hasPluginId("p")).toBe(false);
     expect(reg.phase()).toBe("cleared");
     expect(await rt.dispose()).toEqual([]);
+  });
+
+  test("start() and stop() enforce sub-state machine, passive drain units, and halting recovery", async () => {
+    const reg = createServiceRegistry();
+    const rt = createStaticRuntime(reg);
+    const svcA = defineService<string>("core:a");
+    const svcPassive = defineService<string>("core:passive");
+    const svcB = defineService<string>("core:b");
+    const order: string[] = [];
+
+    // start() before boot() rejects INVALID_PHASE.
+    await expectRejectZeroErrorNoSyncThrow(
+      () =>
+        rt.start({
+          signal: new AbortController().signal,
+          isAborted: () => false,
+          resolveError: (_t, e) => e,
+        }),
+      "INVALID_PHASE",
+    );
+
+    await rt.boot([
+      defineStaticPlugin("p", (boot) => {
+        boot.provide(svcA, {
+          create: (ctx) => {
+            ctx.onStart(() => {
+              order.push("start:a:0");
+            });
+            ctx.onStart(() => {
+              order.push("start:a:1");
+            });
+            ctx.onStop(() => {
+              order.push("stop:a:0");
+            });
+            return "a";
+          },
+        });
+        boot.provide(svcPassive, {
+          deps: { a: svcA },
+          create: (ctx) => {
+            ctx.onStop(() => {
+              order.push("stop:passive:0");
+            });
+            return "passive";
+          },
+        });
+        boot.provide(svcB, {
+          deps: { passive: svcPassive },
+          create: (ctx) => {
+            ctx.onStart(() => {
+              order.push("start:b:0");
+            });
+            ctx.onStop(() => {
+              order.push("stop:b:0");
+            });
+            return "b";
+          },
+        });
+      }),
+    ]);
+
+    expect(rt.phase()).toBe("booted");
+    expect(rt.stoppableUnitCount()).toBe(0);
+
+    const startOutcome = await rt.start({
+      signal: new AbortController().signal,
+      isAborted: () => false,
+      resolveError: (_t, e) => e,
+    });
+    expect(startOutcome).toEqual({ ok: true });
+    expect(rt.phase()).toBe("running");
+    expect(rt.stoppableUnitCount()).toBe(3);
+
+    // Second start() in running rejects INVALID_PHASE.
+    await expectRejectZeroErrorNoSyncThrow(
+      () =>
+        rt.start({
+          signal: new AbortController().signal,
+          isAborted: () => false,
+          resolveError: (_t, e) => e,
+        }),
+      "INVALID_PHASE",
+    );
+
+    const stopFailures = await rt.stop(
+      new AbortController().signal,
+      "shutdown",
+    );
+    expect(stopFailures).toEqual([]);
+    expect(rt.phase()).toBe("stopped");
+    expect(rt.stoppableUnitCount()).toBe(0);
+    expect(order).toEqual([
+      "start:a:0",
+      "start:a:1",
+      "start:b:0",
+      "stop:b:0",
+      "stop:passive:0",
+      "stop:a:0",
+    ]);
+
+    // stop() in stopped is idempotent []; dispose() finishes cleanly.
+    expect(await rt.stop(new AbortController().signal, "shutdown")).toEqual([]);
+    expect(await rt.dispose("shutdown")).toEqual([]);
+    expect(rt.phase()).toBe("disposed");
+    expect(await rt.stop(new AbortController().signal, "shutdown")).toEqual([]);
+
+    // Failure in start() transitions to "halting", rejecting second start() while allowing stop() -> dispose().
+    const reg2 = createServiceRegistry();
+    const rt2 = createStaticRuntime(reg2);
+    const boom = new Error("start fail");
+    const stopOrder: string[] = [];
+    await rt2.boot([
+      defineStaticPlugin("p2", (boot) => {
+        boot.run("first", {
+          execute: (ctx) => {
+            ctx.onStart(() => {
+              throw boom;
+            });
+            ctx.onStop(() => {
+              stopOrder.push("stop:first");
+            });
+          },
+        });
+        boot.run("second", {
+          execute: (ctx) => {
+            ctx.onStop(() => {
+              stopOrder.push("stop:second");
+            });
+          },
+        });
+      }),
+    ]);
+
+    const failedOutcome = await rt2.start({
+      signal: new AbortController().signal,
+      isAborted: () => false,
+      resolveError: (_t, e) => e,
+    });
+    expect(failedOutcome).toEqual({
+      ok: false,
+      hookThrew: true,
+      hookError: boom,
+      error: boom,
+    });
+    expect(rt2.phase()).toBe("halting");
+    expect(rt2.stoppableUnitCount()).toBe(1);
+    await expectRejectZeroErrorNoSyncThrow(
+      () =>
+        rt2.start({
+          signal: new AbortController().signal,
+          isAborted: () => false,
+          resolveError: (_t, e) => e,
+        }),
+      "INVALID_PHASE",
+    );
+    expect(await rt2.stop(new AbortController().signal, "rollback")).toEqual(
+      [],
+    );
+    expect(stopOrder).toEqual(["stop:first"]);
+    expect(await rt2.dispose("rollback")).toEqual([]);
+    expect(rt2.phase()).toBe("disposed");
   });
 });

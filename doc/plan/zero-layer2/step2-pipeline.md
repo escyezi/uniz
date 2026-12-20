@@ -1,6 +1,6 @@
 # Step 2 详细计划：`src/layer2/pipeline/` 无隐藏缓冲直通串联管道
 
-所属总体计划：[README.md](./README.md)  
+所属总体计划：[PLAN.md](./PLAN.md)  
 状态：已完成（方案 A 收口：无 `PipelineOptions` / `label`，已通过全套门禁与 100% 覆盖率验收）  
 日期：2026-12-18  
 目标目录：`packages/zero/src/layer2/pipeline/`  
@@ -379,4 +379,4 @@ export function definePipeline<I, O = I>(id: string): PipelineDefinition<I, O>;
 - [x] 更新 `packages/zero/test/boundary/zero_dependencies_test.ts` 的 Layer 2 公开运行时导出白名单；
 - [x] 编写 `packages/zero/test/layer2/pipeline_test.ts` 覆盖第 6.2 节全部行为、边界、GC 与编译期类型用例（Layer 2 全 13 文件 100.00% Funcs / 100.00% Lines）；
 - [x] 运行 `bun run lint`、`bun run test`、Layer 2 覆盖率与严格 `tsc` 探针全量验收；
-- [x] 复查变更执行路径复杂度与测试耦合度，更新 `doc/plan/zero-layer2/README.md` 状态后收尾。
+- [x] 复查变更执行路径复杂度与测试耦合度，更新 `doc/plan/zero-layer2/PLAN.md` 状态后收尾。

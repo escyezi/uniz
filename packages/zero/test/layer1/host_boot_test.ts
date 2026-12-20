@@ -16,16 +16,16 @@ function delay(ms: number): Promise<void> {
 }
 
 describe("layer1 host boot lifecycle", () => {
-  test("boots empty plugin list and rejects subsequent boot calls without disturbing running host", async () => {
+  test("boots empty plugin list and rejects subsequent boot calls without disturbing booted host", async () => {
     const host = createHost();
     expect(host.phase()).toBe("created");
     expect(host.mountedPlugins()).toEqual([]);
 
     await host.boot([]);
-    expect(host.phase()).toBe("running");
+    expect(host.phase()).toBe("booted");
 
     await expectRejectCode(host.boot([]), "INVALID_PHASE");
-    expect(host.phase()).toBe("running");
+    expect(host.phase()).toBe("booted");
 
     await host.shutdown();
     expect(host.phase()).toBe("stopped");

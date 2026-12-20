@@ -1,6 +1,6 @@
 # Step 3 Review 记录：`src/layer2/event_bus/` 与 `src/layer2/_internal/` 深度审查
 
-所属总体计划：[README.md](./README.md)  
+所属总体计划：[PLAN.md](./PLAN.md)  
 对应设计计划：[step3-event-bus.md](./step3-event-bus.md)  
 审查基线：`feature-zero-layer2` 分支工作区（Step 3 实施完成态）  
 日期：2026-12-18  
@@ -15,7 +15,7 @@
 - 重构复用面：[packages/zero/src/layer2/scoped/](../../../packages/zero/src/layer2/scoped/) 与 [packages/zero/src/layer2/pipeline/definition.ts](../../../packages/zero/src/layer2/pipeline/definition.ts)
 - 架构与边界门禁：[packages/zero/sheriff.config.ts](../../../packages/zero/sheriff.config.ts)、[packages/zero/test/boundary/zero_dependencies_test.ts](../../../packages/zero/test/boundary/zero_dependencies_test.ts)
 - 单元测试：[packages/zero/test/layer2/event_bus_test.ts](../../../packages/zero/test/layer2/event_bus_test.ts)
-- 设计文档：[doc/plan/zero-layer2/README.md](./README.md)、[doc/plan/zero-layer2/step3-event-bus.md](./step3-event-bus.md)
+- 设计文档：[doc/plan/zero-layer2/PLAN.md](./PLAN.md)、[doc/plan/zero-layer2/step3-event-bus.md](./step3-event-bus.md)
 
 ### 1.2 审查基线与修复后验收对比
 | 检查项 | 命令 / 选项 | 审查前基线 | 修复后验收 |
@@ -41,7 +41,7 @@ Step 3 整体架构与分层边界清晰，无循环依赖与外部依赖违规�
 | **T-02** | **Low** | 测试盲点 | [event_bus_test.ts](../../../packages/zero/test/layer2/event_bus_test.ts) | 缺少既有非空桶重入（在 `s2.onDispose` 中注销唯一既有监听者 `s1`，含成功与随后抛错双分支）及“内联同步 dispose 后再抛错”回归用例 | 已完成 |
 | **T-03** | **Low** | 测试盲点 (类型) | [event_bus_test.ts](../../../packages/zero/test/layer2/event_bus_test.ts) | 缺少 `symbol` 键排除、`Events extends object` 拒绝原始类型、`EventBusDefinition.on` 拒绝错误载荷回调类型、及省略泛型参数安全收敛为 `EventName = never` 的类型断言 | 已完成 |
 | **D-01** | **Low** | 文档准确性 | [packages/zero/src/layer2/README.md](../../../packages/zero/src/layer2/README.md) | `pipeline` 与 `scoped` 小节依赖描述漏记 Step 3 抽离后新增的 `_internal` 门面 | 已完成 |
-| **D-02** | **Low** | 文档准确性 | [doc/plan/zero-layer2/README.md](./README.md) | 第 31 行依赖规则未提及 `../_internal/index.ts`；第 46 行未纳入 `defineEventBus` 且「后续声明式管道」措辞已过时 | 已完成 |
+| **D-02** | **Low** | 文档准确性 | [doc/plan/zero-layer2/PLAN.md](./PLAN.md) | 第 31 行依赖规则未提及 `../_internal/index.ts`；第 46 行未纳入 `defineEventBus` 且「后续声明式管道」措辞已过时 | 已完成 |
 
 ---
 
@@ -86,7 +86,7 @@ Step 3 整体架构与分层边界清晰，无循环依赖与外部依赖违规�
 ### D-01 & D-02：文档同步
 
 - **D-01**：更新 [packages/zero/src/layer2/README.md](../../../packages/zero/src/layer2/README.md) 中 `pipeline`（第 41 行）与 `scoped`（第 53 行）的依赖说明，补充 `_internal` 门面。
-- **D-02**：更新 [doc/plan/zero-layer2/README.md](./README.md) 第 31 行补充 `../_internal/index.ts`、第 46 行补充 `defineEventBus` 并去除过时的「后续」措辞，同时在 Step 3 表格中链接本 Review 文档。
+- **D-02**：更新 [doc/plan/zero-layer2/PLAN.md](./PLAN.md) 第 31 行补充 `../_internal/index.ts`、第 46 行补充 `defineEventBus` 并去除过时的「后续」措辞，同时在 Step 3 表格中链接本 Review 文档。
 
 ---
 
@@ -102,5 +102,5 @@ Step 3 整体架构与分层边界清晰，无循环依赖与外部依赖违规�
 - [x] **M-01**（TDD）：先补 GC 回归测试复现滞留，再重构 `createDisposeBridge` 单状态槽释放与总线级 `onCommittedDetach` 转绿；
 - [x] **L-01**（TDD）：先补稀疏/含非对象 `failures` 构造器用例复现，再加固 `freezeFailures` 转绿；
 - [x] **T-01 ~ T-03**：补齐 `emitOptions` / 篡改 `.then` / 既有桶重入与内联抛错 / 编译期类型契约测试；
-- [x] **D-01 / D-02**：同步 `src/layer2/README.md`、`doc/plan/zero-layer2/README.md` 与本 Review 文档状态；
+- [x] **D-01 / D-02**：同步 `src/layer2/README.md`、`doc/plan/zero-layer2/PLAN.md` 与本 Review 文档状态；
 - [x] **终审验收**：重跑 `bun run fmt && bun run lint`、`bun run test`（179/179）、Layer 2 全 20 文件 100.00% Funcs / 100.00% Lines 覆盖率与严格 `tsc` 探针全绿。

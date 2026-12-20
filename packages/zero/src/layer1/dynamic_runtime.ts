@@ -79,7 +79,7 @@ export interface DynamicRuntime {
    *
    * @throws {ZeroError} With `INVALID_PHASE` when called during `"disposing"`, or `REENTRANT_OPERATION` when called during a sync mount/unmount callback.
    */
-  dispose(): readonly DynamicDisposeFailure[];
+  dispose(reason?: "rollback" | "shutdown"): readonly DynamicDisposeFailure[];
 }
 
 /**
@@ -316,7 +316,9 @@ export function createDynamicRuntime(
       return Object.freeze([...mounted.keys()]);
     },
 
-    dispose(): readonly DynamicDisposeFailure[] {
+    dispose(
+      reason: "rollback" | "shutdown" = "shutdown",
+    ): readonly DynamicDisposeFailure[] {
       if (currentPhase === "disposed") {
         return [];
       }
@@ -351,7 +353,7 @@ export function createDynamicRuntime(
       try {
         const entries = [...mounted.values()];
         for (let i = entries.length - 1; i >= 0; i--) {
-          disposeFailures.push(...detach(entries[i]!, "shutdown"));
+          disposeFailures.push(...detach(entries[i]!, reason));
         }
         return disposeFailures;
       } finally {

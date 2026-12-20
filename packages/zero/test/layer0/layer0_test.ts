@@ -3,6 +3,7 @@ import type {
   BootContext,
   BootRegisterContext,
   DisposeScope,
+  LifecycleHook,
   MountContext,
 } from "../../src/layer0/context.ts";
 import {
@@ -171,8 +172,20 @@ describe("layer0 service and plugin definitions", () => {
           const {
             deps: { pool },
             id,
+            onStart,
+            onStop,
             onDispose,
           } = ctx;
+          const startHook: LifecycleHook = (signal) => {
+            void signal.aborted;
+          };
+          const stopHook: LifecycleHook = async (signal) => {
+            void signal.aborted;
+          };
+          onStart(startHook);
+          onStart(() => {});
+          onStop(stopHook);
+          onStop(() => {});
           onDispose(() => {});
           onDispose(async () => {});
           return {
@@ -381,10 +394,24 @@ describe("layer0 service and plugin definitions", () => {
       mount.provide(dogService, dog);
       // @ts-expect-error MountContext.onUnmount was unified into onDispose
       mount.onUnmount(() => {});
+      // @ts-expect-error MountContext must not expose onStart
+      mount.onStart(() => {});
+      // @ts-expect-error MountContext must not expose onStop
+      mount.onStop(() => {});
       // @ts-expect-error DisposeScope does not expose use
       scope.use(dogService);
       // @ts-expect-error DisposeScope does not expose tryUse
       scope.tryUse(dogService);
+      // @ts-expect-error DisposeScope must not expose onStart
+      scope.onStart(() => {});
+      // @ts-expect-error DisposeScope must not expose onStop
+      scope.onStop(() => {});
+      // @ts-expect-error BootRegisterContext does not expose onStop
+      boot.onStop(() => {});
+      // @ts-expect-error BootContext.onStart hook signal parameter must be AbortSignal
+      ctx.onStart((bad: number) => void bad);
+      // @ts-expect-error BootContext.onStop hook signal parameter must be AbortSignal
+      ctx.onStop((bad: number) => void bad);
     };
     expect(typeof checkRejections).toBe("function");
   });

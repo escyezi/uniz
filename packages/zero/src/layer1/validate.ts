@@ -100,9 +100,9 @@ function validatePlugin<TDef, TFn>(
   }
   // Read each property once to defend against mutable or getter-backed unfrozen descriptors.
   const record = value as Record<string, unknown>;
-  const kind = record.kind;
+  const kind = record["kind"];
   const fn = record[fnKey];
-  const rawId = record.id;
+  const rawId = record["id"];
   if (kind !== expectedKind || typeof fn !== "function") {
     const field = kind !== expectedKind ? "kind" : fnKey;
     throw new ZeroError(
@@ -177,8 +177,8 @@ export function validateSpec<TFn>(
     );
   }
   const record = spec as Record<string, unknown>;
-  const deps = record.deps;
-  const optDeps = record.optDeps;
+  const deps = record["deps"];
+  const optDeps = record["optDeps"];
   const fn = record[fnKey];
   if (typeof fn !== "function") {
     const article = fnKey === "execute" ? "an" : "a";
@@ -195,15 +195,146 @@ export function validateSpec<TFn>(
   };
 }
 
-/** Validates that a cleanup callback passed to `onDispose` is a function. */
-export function assertHookFunction(hook: unknown, context: string): void {
+/** Validates that a lifecycle or cleanup callback is a function. */
+export function assertHookFunction(
+  hook: unknown,
+  context: string,
+  hookName = "onDispose",
+): void {
   if (typeof hook !== "function") {
     throw new ZeroError(
       "INVALID_ARGUMENT",
-      `${context}: onDispose hook must be a function.`,
+      `${context}: ${hookName} hook must be a function.`,
       { details: { context, field: "hook" } },
     );
   }
+}
+
+const ABORT_SIGNAL_ABORTED_GETTER = Object.getOwnPropertyDescriptor(
+  AbortSignal.prototype,
+  "aborted",
+)?.get as (() => boolean) | undefined;
+
+const ABORT_SIGNAL_REASON_GETTER = Object.getOwnPropertyDescriptor(
+  AbortSignal.prototype,
+  "reason",
+)?.get as (() => unknown) | undefined;
+
+const ABORT_SIGNAL_ANY =
+  typeof AbortSignal.any === "function"
+    ? (AbortSignal.any as (signals: readonly AbortSignal[]) => AbortSignal)
+    : undefined;
+
+const EVENT_TARGET_ADD_LISTENER = EventTarget.prototype.addEventListener;
+const EVENT_TARGET_REMOVE_LISTENER = EventTarget.prototype.removeEventListener;
+
+/**
+ * Reads `AbortSignal.aborted` via the prototype getter when available so own-property
+ * shadowing on forged or mutated instances cannot spoof the internal `[[AbortSignal]]` brand.
+ */
+export function readAbortSignalAborted(signal: AbortSignal): boolean {
+  return ABORT_SIGNAL_ABORTED_GETTER
+    ? Boolean(ABORT_SIGNAL_ABORTED_GETTER.call(signal))
+    : signal.aborted;
+}
+
+/** Defensively reads `AbortSignal.reason` via the prototype getter without throwing. */
+export function tryReadAbortSignalReason(
+  signal: AbortSignal,
+): { readonly ok: true; readonly reason: unknown } | { readonly ok: false } {
+  try {
+    const reason: unknown = ABORT_SIGNAL_REASON_GETTER
+      ? ABORT_SIGNAL_REASON_GETTER.call(signal)
+      : signal.reason;
+    return { ok: true, reason };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
+ * Subscribes a single-shot callback for genuine aborts of `signal` and returns an idempotent disposer.
+ * Prefers an isolated dependent signal via `AbortSignal.any([signal])` so propagation follows
+ * `AbortSignal`'s internal abort algorithms rather than `signal`'s public event listener chain
+ * (immune to `stopImmediatePropagation()` and synthetic `dispatchEvent(new Event("abort"))`).
+ * Falls back to a guarded non-`once` `EventTarget.prototype` listener when `AbortSignal.any` is unavailable.
+ */
+export function addAbortListenerOnce(
+  signal: AbortSignal,
+  listener: () => void,
+): () => void {
+  let target: AbortSignal | null = ABORT_SIGNAL_ANY
+    ? ABORT_SIGNAL_ANY.call(AbortSignal, [signal])
+    : signal;
+
+  const detach = (): void => {
+    const currentTarget = target;
+    if (currentTarget === null) {
+      return;
+    }
+    target = null;
+    try {
+      EVENT_TARGET_REMOVE_LISTENER.call(currentTarget, "abort", onAbort);
+    } catch {
+      // Best-effort listener cleanup.
+    }
+  };
+
+  const onAbort = (): void => {
+    if (target === null || !readAbortSignalAborted(signal)) {
+      return;
+    }
+    detach();
+    listener();
+  };
+
+  EVENT_TARGET_ADD_LISTENER.call(target, "abort", onAbort);
+  return detach;
+}
+
+/**
+ * Validates optional `{ signal?: AbortSignal }` arguments in a single property read
+ * and performs an internal-slot brand check via `AbortSignal.prototype.aborted`.
+ */
+export function validateSignalOptions(
+  options: unknown,
+  context: string,
+): AbortSignal | undefined {
+  if (options === undefined) {
+    return undefined;
+  }
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    Array.isArray(options)
+  ) {
+    throw new ZeroError(
+      "INVALID_ARGUMENT",
+      `${context}: options must be an object.`,
+      { details: { context } },
+    );
+  }
+  const signal = (options as Record<string, unknown>)["signal"];
+  if (signal === undefined) {
+    return undefined;
+  }
+  if (!(signal instanceof AbortSignal)) {
+    throw new ZeroError(
+      "INVALID_ARGUMENT",
+      `${context}: signal must be an AbortSignal.`,
+      { details: { context, field: "signal" } },
+    );
+  }
+  try {
+    readAbortSignalAborted(signal);
+  } catch {
+    throw new ZeroError(
+      "INVALID_ARGUMENT",
+      `${context}: signal must be a valid AbortSignal.`,
+      { details: { context, field: "signal" } },
+    );
+  }
+  return signal;
 }
 
 /**

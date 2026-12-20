@@ -26,7 +26,7 @@ function assertDeeplyFrozenAndJsonSafe(snapshot: HostSnapshot): void {
 }
 
 describe("layer1 host.inspect()", () => {
-  test("projects atomic committed runtime state across all 5 phases without leaking references or values", async () => {
+  test("projects atomic committed runtime state across all 7 phases without leaking references or values", async () => {
     const configSvc = defineService<{ readonly secret: string }>("core:config");
     const privatePoolSvc = defineService<{ readonly secretPool: true }>(
       "core:_pool",
@@ -34,6 +34,9 @@ describe("layer1 host.inspect()", () => {
     const dbSvc = defineService<{ readonly query: () => string }>("core:db");
 
     const poolGate = createDeferred();
+    const startGate = createDeferred();
+    const stopGate = createDeferred();
+    const staticDisposeEntered = createDeferred();
     const disposeGate = createDeferred();
     const host = createHost();
 
@@ -53,6 +56,8 @@ describe("layer1 host.inspect()", () => {
     let midPoolSnap: HostSnapshot | undefined;
     let midMountSnap: HostSnapshot | undefined;
     let midUnmountSnap: HostSnapshot | undefined;
+    let midStartSnap: HostSnapshot | undefined;
+    let midStopSnap: HostSnapshot | undefined;
     const midDynamicShutdownSnaps: HostSnapshot[] = [];
     let midStaticShutdownSnap: HostSnapshot | undefined;
 
@@ -62,8 +67,17 @@ describe("layer1 host.inspect()", () => {
         boot.provide(privatePoolSvc, {
           deps: { config: configSvc },
           create: async (ctx) => {
+            ctx.onStart(async () => {
+              midStartSnap = host.inspect();
+              await startGate.promise;
+            });
+            ctx.onStop(async () => {
+              midStopSnap = host.inspect();
+              await stopGate.promise;
+            });
             ctx.onDispose(async () => {
               midStaticShutdownSnap = host.inspect();
+              staticDisposeEntered.resolve();
               await disposeGate.promise;
             });
             midPoolSnap = host.inspect();
@@ -108,10 +122,10 @@ describe("layer1 host.inspect()", () => {
     poolGate.resolve();
     await bootPromise;
 
-    // 4. running (idle) — committed static plugins (registration order) & frozen services (bind order)
-    const runningSnap = host.inspect();
-    expect(runningSnap).toEqual({
-      phase: "running",
+    // 4. booted (idle) — committed static plugins (registration order) & frozen services (bind order)
+    const bootedSnap = host.inspect();
+    expect(bootedSnap).toEqual({
+      phase: "booted",
       staticPlugins: ["core", "cfg"],
       services: [
         { serviceId: "core:config", pluginId: "cfg" },
@@ -120,12 +134,11 @@ describe("layer1 host.inspect()", () => {
       ],
       dynamicPlugins: [],
     });
-    // Snapshot never leaks service values or ServiceDefinition references.
-    expect(JSON.stringify(runningSnap)).not.toContain("top-secret-value");
-    expect(JSON.stringify(runningSnap)).not.toContain("secretPool");
-    assertDeeplyFrozenAndJsonSafe(runningSnap);
+    expect(JSON.stringify(bootedSnap)).not.toContain("top-secret-value");
+    expect(JSON.stringify(bootedSnap)).not.toContain("secretPool");
+    assertDeeplyFrozenAndJsonSafe(bootedSnap);
 
-    // 5. running (during sync mount and unmount callbacks)
+    // Mount and hot-swap in booted phase before start().
     const d1 = defineDynamicPlugin("d1", (ctx) => {
       midMountSnap = host.inspect();
       ctx.onDispose(() => {
@@ -145,29 +158,73 @@ describe("layer1 host.inspect()", () => {
     });
 
     host.mount(d1);
-    // d1 is not yet committed while its mount() callback runs.
     expect(midMountSnap?.dynamicPlugins).toEqual([]);
-
     host.mount(d2);
     expect(host.inspect().dynamicPlugins).toEqual([
       { pluginId: "d1", disposeHookCount: 1 },
       { pluginId: "d2", disposeHookCount: 2 },
     ]);
-
     host.unmount(d1);
-    // d1 is removed from mounted state before its dispose hooks execute.
     expect(midUnmountSnap?.dynamicPlugins).toEqual([
       { pluginId: "d2", disposeHookCount: 2 },
     ]);
 
-    host.mount(d3);
-    expect(host.inspect().dynamicPlugins).toEqual([
-      { pluginId: "d2", disposeHookCount: 2 },
-      { pluginId: "d3", disposeHookCount: 1 },
-    ]);
+    // 5. starting phase — static plugins, services, and mounted dynamic plugins remain intact
+    const startPromise = host.start();
+    expect(midStartSnap).toEqual({
+      phase: "starting",
+      staticPlugins: ["core", "cfg"],
+      services: [
+        { serviceId: "core:config", pluginId: "cfg" },
+        { serviceId: "core:_pool", pluginId: "core" },
+        { serviceId: "core:db", pluginId: "core" },
+      ],
+      dynamicPlugins: [{ pluginId: "d2", disposeHookCount: 2 }],
+    });
+    assertDeeplyFrozenAndJsonSafe(midStartSnap!);
 
-    // 6. shutting_down (stage 1 dynamic shrinks one-by-one + stage 2 static)
+    startGate.resolve();
+    await startPromise;
+
+    // 6. running phase — dynamic hot-swapping continues to work
+    host.mount(d3);
+    const runningSnap = host.inspect();
+    expect(runningSnap).toEqual({
+      phase: "running",
+      staticPlugins: ["core", "cfg"],
+      services: [
+        { serviceId: "core:config", pluginId: "cfg" },
+        { serviceId: "core:_pool", pluginId: "core" },
+        { serviceId: "core:db", pluginId: "core" },
+      ],
+      dynamicPlugins: [
+        { pluginId: "d2", disposeHookCount: 2 },
+        { pluginId: "d3", disposeHookCount: 1 },
+      ],
+    });
+    assertDeeplyFrozenAndJsonSafe(runningSnap);
+
+    // 7. shutting_down — Stage 1 (onStop) keeps ALL dynamic plugins mounted!
     const shutdownPromise = host.shutdown();
+    expect(midStopSnap).toEqual({
+      phase: "shutting_down",
+      staticPlugins: ["core", "cfg"],
+      services: [
+        { serviceId: "core:config", pluginId: "cfg" },
+        { serviceId: "core:_pool", pluginId: "core" },
+        { serviceId: "core:db", pluginId: "core" },
+      ],
+      dynamicPlugins: [
+        { pluginId: "d2", disposeHookCount: 2 },
+        { pluginId: "d3", disposeHookCount: 1 },
+      ],
+    });
+    assertDeeplyFrozenAndJsonSafe(midStopSnap!);
+
+    stopGate.resolve();
+    await staticDisposeEntered.promise;
+
+    // Stage 2 dynamic plugins shrink one-by-one; Stage 3 static sees empty dynamicPlugins.
     expect(midDynamicShutdownSnaps).toEqual([
       {
         phase: "shutting_down",
@@ -194,8 +251,6 @@ describe("layer1 host.inspect()", () => {
       assertDeeplyFrozenAndJsonSafe(snap);
     }
 
-    // Flush microtasks so async static dispose reaches disposeGate.
-    await Promise.resolve();
     expect(midStaticShutdownSnap).toEqual({
       phase: "shutting_down",
       staticPlugins: ["core", "cfg"],
@@ -211,7 +266,7 @@ describe("layer1 host.inspect()", () => {
     disposeGate.resolve();
     await shutdownPromise;
 
-    // 7. stopped phase — all lists cleared for GC
+    // 8. stopped phase — all lists cleared for GC
     const stoppedSnap = host.inspect();
     expect(stoppedSnap).toEqual({
       phase: "stopped",

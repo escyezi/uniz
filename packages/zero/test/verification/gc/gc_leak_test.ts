@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  type BootContext,
   createHost,
   defineDynamicPlugin,
   defineService,
@@ -56,17 +57,31 @@ async function exerciseShutdown(host: Host): Promise<TrackedRef[]> {
   const service = defineService<{ readonly payload: Uint8Array }>(
     "gc:shutdown-service",
   );
+  let staticStartCount = 0;
+  let staticStopCount = 0;
   let staticDisposeCount = 0;
   const staticPlugin = defineStaticPlugin("gc:shutdown-static", (boot) => {
     boot.provide(service, {
       create: (ctx) => {
         const value = { payload: new Uint8Array(MIB) };
+        const startHook = (): void => {
+          staticStartCount++;
+          void value.payload.byteLength;
+        };
+        const stopHook = (): void => {
+          staticStopCount++;
+          void value.payload.byteLength;
+        };
         const hook = (): void => {
           staticDisposeCount++;
           void value.payload.byteLength;
         };
         refs.push(track("shutdown service", value));
+        refs.push(track("shutdown start hook", startHook));
+        refs.push(track("shutdown stop hook", stopHook));
         refs.push(track("shutdown static hook", hook));
+        ctx.onStart(startHook);
+        ctx.onStop(stopHook);
         ctx.onDispose(hook);
         return value;
       },
@@ -84,8 +99,12 @@ async function exerciseShutdown(host: Host): Promise<TrackedRef[]> {
 
   await host.boot([staticPlugin]);
   host.mount(dynamic);
-  expect(aliveLabels(refs).length).toBe(refs.length);
-  await host.shutdown();
+  await host.start();
+  expect(staticStartCount).toBe(1);
+  const stopAc = new AbortController();
+  refs.push(track("shutdown stop signal", stopAc.signal));
+  await host.shutdown({ signal: stopAc.signal });
+  expect(staticStopCount).toBe(1);
   expect(staticDisposeCount).toBe(1);
   return refs;
 }
@@ -103,12 +122,22 @@ async function exerciseBootRollback(
     boot.provide(service, {
       create: (ctx) => {
         const value = { payload: new Uint8Array(MIB) };
+        const startHook = (): void => {
+          void value.payload.byteLength;
+        };
+        const stopHook = (): void => {
+          void value.payload.byteLength;
+        };
         const hook = (): void => {
           onRollback();
           void value.payload.byteLength;
         };
         refs.push(track("rollback service", value));
+        refs.push(track("rollback start hook", startHook));
+        refs.push(track("rollback stop hook", stopHook));
         refs.push(track("rollback static hook", hook));
+        ctx.onStart(startHook);
+        ctx.onStop(stopHook);
         ctx.onDispose(hook);
         return value;
       },
@@ -181,35 +210,91 @@ function runLaterDynamicCycle(
   expect(host.unmount(plugin)).toBe(true);
 }
 
-function makeIndependentDisposeHook(onDisposed: () => void): () => void {
-  return () => {
-    onDisposed();
+function makeIndependentStartHook(
+  onStarted: () => void,
+  startRefs: TrackedRef[],
+): () => void {
+  const startPayload = new Uint8Array(MIB);
+  const hook = (): void => {
+    void startPayload.byteLength;
+    onStarted();
   };
+  startRefs.push(
+    track("running start hook", hook),
+    track("running start payload", startPayload),
+  );
+  return hook;
 }
 
-async function exerciseRunningBootReclamation(
+function makeIndependentStopHook(
+  onStopped: () => void,
+  stopRefs: TrackedRef[],
+): () => void {
+  const stopPayload = new Uint8Array(MIB);
+  const hook = (): void => {
+    void stopPayload.byteLength;
+    onStopped();
+  };
+  stopRefs.push(
+    track("stopped stop hook", hook),
+    track("stopped stop payload", stopPayload),
+  );
+  return hook;
+}
+
+function makeIndependentDisposeHook(
+  onDisposed: () => void,
+  disposeRefs: TrackedRef[],
+): () => void {
+  const disposePayload = new Uint8Array(MIB);
+  const hook = (): void => {
+    void disposePayload.byteLength;
+    onDisposed();
+  };
+  disposeRefs.push(
+    track("stopped dispose hook", hook),
+    track("stopped dispose payload", disposePayload),
+  );
+  return hook;
+}
+
+async function exerciseThreeStageReclamation(
   host: Host,
+  onStarted: () => void,
+  onStopped: () => void,
   onDisposed: () => void,
 ): Promise<{
-  readonly refs: readonly TrackedRef[];
+  readonly bootedRefs: readonly TrackedRef[];
+  readonly runningRefs: TrackedRef[];
+  readonly stoppedRefs: TrackedRef[];
+  readonly retainedRevokedBootCtx: BootContext;
   readonly service: ReturnType<typeof defineService<{ readonly ok: true }>>;
 }> {
-  const refs: TrackedRef[] = [];
-  const service = defineService<{ readonly ok: true }>("gc:running-service");
-  const absentOpt = defineService<unknown>("gc:running-absent-opt");
+  const bootedRefs: TrackedRef[] = [];
+  const runningRefs: TrackedRef[] = [];
+  const stoppedRefs: TrackedRef[] = [];
+  const service = defineService<{ readonly ok: true }>("gc:3stage-service");
+  const absentOpt = defineService<unknown>("gc:3stage-absent-opt");
   const initPayload = new Uint8Array(MIB);
   const runPayload = new Uint8Array(MIB);
-  const disposeHook = makeIndependentDisposeHook(onDisposed);
+  const startHook = makeIndependentStartHook(onStarted, runningRefs);
+  const stopHook = makeIndependentStopHook(onStopped, stoppedRefs);
+  const disposeHook = makeIndependentDisposeHook(onDisposed, stoppedRefs);
 
-  const create = (ctx: { onDispose: (hook: () => void) => void }) => {
+  let retainedRevokedBootCtx!: BootContext;
+
+  const create = (ctx: BootContext<unknown, { readonly absent?: unknown }>) => {
     void initPayload.byteLength;
+    retainedRevokedBootCtx = ctx as BootContext;
+    ctx.onStart(startHook);
+    ctx.onStop(stopHook);
     ctx.onDispose(disposeHook);
     return { ok: true as const };
   };
   const execute = (): void => {
     void runPayload.byteLength;
   };
-  const plugin = defineStaticPlugin("gc:running-static", (boot) => {
+  const plugin = defineStaticPlugin("gc:3stage-static", (boot) => {
     boot.provide(service, {
       optDeps: { absent: absentOpt },
       create,
@@ -221,23 +306,88 @@ async function exerciseRunningBootReclamation(
     });
   });
 
-  refs.push(
-    track("running static plugin", plugin),
-    track("running absent optDep token", absentOpt),
-    track("running create closure", create),
-    track("running create init payload", initPayload),
-    track("running execute closure", execute),
-    track("running execute payload", runPayload),
+  bootedRefs.push(
+    track("booted static plugin", plugin),
+    track("booted absent optDep token", absentOpt),
+    track("booted create closure", create),
+    track("booted create init payload", initPayload),
+    track("booted execute closure", execute),
+    track("booted execute payload", runPayload),
   );
 
   await host.boot([plugin]);
-  return { refs, service };
+  return {
+    bootedRefs,
+    runningRefs,
+    stoppedRefs,
+    retainedRevokedBootCtx,
+    service,
+  };
+}
+
+async function callStartWithTrackedSignal(
+  host: Host,
+  runningRefs: TrackedRef[],
+): Promise<void> {
+  const startAc = new AbortController();
+  const startOptions = { signal: startAc.signal };
+  runningRefs.push(
+    track("running start options", startOptions),
+    track("running start AbortController", startAc),
+    track("running start signal", startAc.signal),
+  );
+  await host.start(startOptions);
+}
+
+async function callShutdownWithTrackedSignal(
+  host: Host,
+  stoppedRefs: TrackedRef[],
+): Promise<void> {
+  const stopAc = new AbortController();
+  const stopOptions = { signal: stopAc.signal };
+  stoppedRefs.push(
+    track("stopped shutdown options", stopOptions),
+    track("stopped shutdown signal", stopAc.signal),
+  );
+  await host.shutdown(stopOptions);
+}
+
+async function exerciseBootedSkipStartShutdown(
+  host: Host,
+): Promise<TrackedRef[]> {
+  const refs: TrackedRef[] = [];
+  const startPayload = new Uint8Array(MIB);
+  const stopPayload = new Uint8Array(MIB);
+  const startHook = (): void => {
+    void startPayload.byteLength;
+  };
+  const stopHook = (): void => {
+    void stopPayload.byteLength;
+  };
+  refs.push(
+    track("skipped start hook", startHook),
+    track("skipped start payload", startPayload),
+    track("skipped stop hook", stopHook),
+    track("skipped stop payload", stopPayload),
+  );
+  await host.boot([
+    defineStaticPlugin("gc:skip-start", (boot) => {
+      boot.run("unused", {
+        execute: (ctx) => {
+          ctx.onStart(startHook);
+          ctx.onStop(stopHook);
+        },
+      });
+    }),
+  ]);
+  await host.shutdown();
+  return refs;
 }
 
 describe("layer1 GC strong-reference release", () => {
-  test("releases BootUnit closures, init payloads, and unprovided optDep tokens while running", async () => {
+  test("reclaims references across three lifecycle stages (booted -> running -> stopped) even with retained revoked BootContext", async () => {
     for (const observed of [false, true]) {
-      let disposedCount = 0;
+      const counters = { started: 0, stopped: 0, disposed: 0 };
       let eventCount = 0;
       const host = observed
         ? createHost({
@@ -247,32 +397,79 @@ describe("layer1 GC strong-reference release", () => {
           })
         : createHost();
       const retainedControl = { retained: true };
-      const { refs, service } = await exerciseRunningBootReclamation(
+      const {
+        bootedRefs,
+        runningRefs,
+        stoppedRefs,
+        retainedRevokedBootCtx,
+        service,
+      } = await exerciseThreeStageReclamation(
         host,
         () => {
-          disposedCount += 1;
+          counters.started += 1;
+        },
+        () => {
+          counters.stopped += 1;
+        },
+        () => {
+          counters.disposed += 1;
         },
       );
 
-      expect(host.phase()).toBe("running");
-      await expectCollected(refs, retainedControl);
+      // Stage 1 ("booted"): BootUnit closures, init payloads, and unprovided optDep tokens are already reclaimed.
+      expect(host.phase()).toBe("booted");
+      expectZeroError(
+        () => retainedRevokedBootCtx.onStart(() => {}),
+        "CONTEXT_REVOKED",
+      );
+      expectZeroError(
+        () => retainedRevokedBootCtx.onStop(() => {}),
+        "CONTEXT_REVOKED",
+      );
+      expectZeroError(
+        () => retainedRevokedBootCtx.onDispose(() => {}),
+        "CONTEXT_REVOKED",
+      );
+      await expectCollected(bootedRefs, retainedControl);
       expect(host.use(service)).toEqual({ ok: true });
       expect(host.inspect()).toEqual({
-        phase: "running",
-        staticPlugins: ["gc:running-static"],
+        phase: "booted",
+        staticPlugins: ["gc:3stage-static"],
         services: [
-          { serviceId: "gc:running-service", pluginId: "gc:running-static" },
+          { serviceId: "gc:3stage-service", pluginId: "gc:3stage-static" },
         ],
         dynamicPlugins: [],
       });
-      expect(disposedCount).toBe(0);
 
-      await host.shutdown();
-      expect(disposedCount).toBe(1);
+      // Stage 2 ("running"): onStart hooks, start(options), and start AbortController are reclaimed,
+      // even though retainedRevokedBootCtx is STILL held by the caller!
+      await callStartWithTrackedSignal(host, runningRefs);
+      expect(host.phase()).toBe("running");
+      expect(counters.started).toBe(1);
+      await expectCollected(runningRefs, retainedControl);
+      expect(counters.stopped).toBe(0);
+      expect(counters.disposed).toBe(0);
+
+      // Stage 3 ("stopped"): onStop, stopSignal, onDispose hooks are all reclaimed,
+      // still with retainedRevokedBootCtx held alive!
+      await callShutdownWithTrackedSignal(host, stoppedRefs);
+      expect(host.phase()).toBe("stopped");
+      expect(counters.stopped).toBe(1);
+      expect(counters.disposed).toBe(1);
+      await expectCollected(stoppedRefs, retainedControl);
+      expect(retainedRevokedBootCtx.id).toBe("gc:3stage-static");
       if (observed) {
         expect(eventCount).toBeGreaterThan(0);
       }
     }
+  });
+
+  test("releases unused onStart/onStop closures when shutting down directly from booted without start()", async () => {
+    const host = createHost();
+    const retainedControl = { retained: true };
+    const refs = await exerciseBootedSkipStartShutdown(host);
+    expect(host.phase()).toBe("stopped");
+    await expectCollected(refs, retainedControl);
   });
 
   test("releases static services, hooks, and dynamic plugins after shutdown", async () => {
@@ -304,6 +501,7 @@ describe("layer1 GC strong-reference release", () => {
   test("does not retain sampled plugins or payloads across 10000 hot swaps", async () => {
     const host = createHost();
     await host.boot([]);
+    await host.start();
     for (let index = 0; index < 500; index++) {
       const plugin = defineDynamicPlugin("gc:warmup", () => {});
       host.mount(plugin);

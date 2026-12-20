@@ -232,7 +232,8 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     const shutdownStart = events.find((e) => e.type === "shutdown:start");
     expect(shutdownStart).toEqual({
       type: "shutdown:start",
-      fromPhase: "running",
+      fromPhase: "booted",
+      staticStopUnitCount: 0,
       dynamicCount: 1,
       staticDisposeUnitCount: 1,
     });
@@ -250,6 +251,7 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
       {
         type: "shutdown:start",
         fromPhase: "created",
+        staticStopUnitCount: 0,
         dynamicCount: 0,
         staticDisposeUnitCount: 0,
       },
@@ -332,6 +334,8 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
       },
       ok: false,
       error: primary,
+      startHookCount: 0,
+      stopHookCount: 0,
       disposeHookCount: 0,
     });
     if (failedUnitEnd?.type === "boot:unit:end") {
@@ -465,7 +469,7 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
         boot.provide(svc, { create: () => "ok" });
       }),
     ]);
-    expect(host.phase()).toBe("running");
+    expect(host.phase()).toBe("booted");
     expect(host.use(svc)).toBe("ok");
 
     const dyn = defineDynamicPlugin("dyn", () => {});
@@ -520,6 +524,10 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
           "REENTRANT_OPERATION",
         ),
         expectRejectZeroErrorNoSyncThrow(
+          () => host.start(),
+          "REENTRANT_OPERATION",
+        ),
+        expectRejectZeroErrorNoSyncThrow(
           () => host.shutdown(),
           "REENTRANT_OPERATION",
         ),
@@ -544,6 +552,8 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
       defineStaticPlugin("core", (boot) => {
         boot.provide(svc, {
           create: async (ctx) => {
+            ctx.onStart(() => {});
+            ctx.onStop(() => {});
             ctx.onDispose(() => {});
             await gate.promise;
             return "live-service";
@@ -556,15 +566,21 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
 
     const dyn = defineDynamicPlugin("dyn", () => {});
     host.mount(dyn);
+    await host.start();
     host.unmount(dyn);
     await host.shutdown();
 
     await Promise.all(asyncRejectChecks);
     expect(onEventErrorChecked).toBe(true);
-    // Explicitly verify critical transitions were checked (especially booting -> running!).
     expect(checkedEvents).toContain("phase:change");
     expect(checkedEvents).toContain("boot:end");
     expect(checkedEvents).toContain("onEventError:boot:end");
+    expect(checkedEvents).toContain("start:start");
+    expect(checkedEvents).toContain("static:start:start");
+    expect(checkedEvents).toContain("static:start:end");
+    expect(checkedEvents).toContain("start:end");
+    expect(checkedEvents).toContain("static:stop:start");
+    expect(checkedEvents).toContain("static:stop:end");
     expect(checkedEvents).toContain("dynamic:mount:start");
     expect(checkedEvents).toContain("dynamic:mount:end");
     expect(checkedEvents).toContain("dynamic:unmount:start");
@@ -631,5 +647,44 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
       { type: "phase:change", from: "booting", to: "stopped" },
       { type: "boot:end", ok: false, error: proxyErr },
     ]);
+  });
+
+  test("deeply freezes failures on start:rollback:end and static:stop:end events", async () => {
+    const events: HostEvent[] = [];
+    const host = createHost({
+      onEvent: (e) => events.push(e),
+    });
+    const startBoom = new Error("start fail");
+    const stopBoom = new Error("stop fail");
+    await host.boot([
+      defineStaticPlugin("core", (boot) => {
+        boot.run("worker", {
+          execute: (ctx) => {
+            ctx.onStart(() => {
+              throw startBoom;
+            });
+            ctx.onStop(() => {
+              throw stopBoom;
+            });
+          },
+        });
+      }),
+    ]);
+
+    await expectRejectCode(host.start(), "ROLLBACK_FAILED");
+
+    const stopEnd = events.find((e) => e.type === "static:stop:end");
+    const rollbackEnd = events.find((e) => e.type === "start:rollback:end");
+    expect(stopEnd).toBeDefined();
+    expect(rollbackEnd).toBeDefined();
+    if (stopEnd?.type === "static:stop:end") {
+      expect(stopEnd.reason).toBe("rollback");
+      expect(Object.isFrozen(stopEnd.failures)).toBe(true);
+      expect(Object.isFrozen(stopEnd.failures[0])).toBe(true);
+    }
+    if (rollbackEnd?.type === "start:rollback:end") {
+      expect(Object.isFrozen(rollbackEnd.failures)).toBe(true);
+      expect(Object.isFrozen(rollbackEnd.failures[0])).toBe(true);
+    }
   });
 });

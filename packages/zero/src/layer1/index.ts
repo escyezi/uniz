@@ -2,6 +2,7 @@ export {
   type DisposeFailure,
   type DynamicDisposeFailure,
   type StaticDisposeFailure,
+  type StaticStopFailure,
   ZeroError,
   type ZeroErrorCode,
   type ZeroErrorDetails,
@@ -17,7 +18,9 @@ export {
   type HostEvent,
   type HostOptions,
   type HostPhase,
+  type HostShutdownOptions,
   type HostSnapshot,
+  type HostStartOptions,
   type ServiceSnapshot,
   type StaticUnitIdentity,
 } from "./host.ts";

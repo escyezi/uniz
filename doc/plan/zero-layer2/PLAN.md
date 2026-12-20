@@ -72,9 +72,10 @@
 
 以下模块仅作方向记录，每项在动工前均需单独评估“是否足够通用、是否该放进 `@escyezi/zero` 还是留在上层”：
 
+> 注：原候选池中的「应用开闸与排空生命周期（`src/layer2/lifecycle/`）」经方案对比评审后已取消独立 Layer 2 模块，直接沉淀为 Layer 0 / Layer 1 `Host` 原生应用生命周期能力（见 [../zero-host-lifecycle/PLAN.md](../zero-host-lifecycle/PLAN.md)）。
+
 | 候选方向 | 预估路径 | 待讨论的核心问题 |
 | --- | --- | --- |
-| 应用开闸与排空生命周期 | `src/layer2/lifecycle/` | 单阶段还是多阶段停机（`stopAdmission` / `stop`）；是否过于贴近特定应用架构 |
 | 异步后台任务托管 | `src/layer2/supervisor/` | 动态插件同步 `onDispose` 与异步排空断层的最小解法；是否需要内置周期调度与时钟 seam |
 | 动态插件控制面 | `src/layer2/control_plane/` | `hotSwap` 回退策略与故障隔离批量挂载是否适合收敛为通用抽象，还是保留在业务宿主层 |
 

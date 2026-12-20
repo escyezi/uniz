@@ -2,6 +2,7 @@ export type {
   BootContext,
   BootRegisterContext,
   DisposeScope,
+  LifecycleHook,
   MountContext,
 } from "./context.ts";
 export {
