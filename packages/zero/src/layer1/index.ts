@@ -1,8 +1,8 @@
 export {
   type DisposeFailure,
-  type DynamicDisposeFailure,
-  type StaticDisposeFailure,
-  type StaticStopFailure,
+  type MountFailure,
+  type UnitDisposeFailure,
+  type StopFailure,
   ZeroError,
   type ZeroErrorCode,
   type ZeroErrorDetails,
@@ -13,7 +13,7 @@ export {
   type BootOptDepSnapshot,
   type BootUnitDescriptor,
   createHost,
-  type DynamicPluginSnapshot,
+  type PluginSnapshot,
   type Host,
   type HostEvent,
   type HostOptions,
@@ -22,5 +22,7 @@ export {
   type HostSnapshot,
   type HostStartOptions,
   type ServiceSnapshot,
-  type StaticUnitIdentity,
+  type UnitIdentity,
 } from "./host.ts";
+
+export type { PluginDefinition } from "./validate.ts";

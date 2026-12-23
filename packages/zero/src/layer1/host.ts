@@ -1,18 +1,16 @@
-import type {
-  DynamicPluginDefinition,
-  ServiceDefinition,
-  StaticPluginDefinition,
-} from "../layer0/index.ts";
-import {
-  createDynamicRuntime,
-  type DynamicRuntime,
-} from "./dynamic_runtime.ts";
+import type { ServiceDefinition } from "../layer0/index.ts";
+import { type CollectedPlugin, collectPlugins } from "./collector.ts";
+import * as mountRuntime from "./mount_runtime.ts";
+import { planBoot } from "./planner.ts";
+import { createPluginRegistry, type PendingPlugin } from "./plugin_registry.ts";
 import {
   createDisposeError,
   type DisposeFailure,
   wrapRollbackError,
+  ZeroError,
 } from "./errors.ts";
 import {
+  buildBootPlanDescriptors,
   createHostEventEmitter,
   type HostEventEmitter,
   type HostOptions,
@@ -25,22 +23,24 @@ import {
   createStartCancellation,
   type StartCancellation,
 } from "./start_cancellation.ts";
+import { createUnitRuntime, type StartOutcome } from "./unit_runtime.ts";
 import {
-  createStaticRuntime,
-  type StaticStartOutcome,
-} from "./static_runtime.ts";
-import { validateSignalOptions } from "./validate.ts";
+  assertArray,
+  assertValidId,
+  type PluginDefinition,
+  validateSignalOptions,
+} from "./validate.ts";
 
 export type {
   BootDepSnapshot,
   BootOptDepSnapshot,
   BootUnitDescriptor,
-  DynamicPluginSnapshot,
+  PluginSnapshot,
   HostEvent,
   HostOptions,
   HostSnapshot,
   ServiceSnapshot,
-  StaticUnitIdentity,
+  UnitIdentity,
 } from "./observer.ts";
 export type { HostPhase } from "./phase.ts";
 
@@ -56,99 +56,64 @@ export interface HostShutdownOptions {
   readonly signal?: AbortSignal;
 }
 
-/**
- * In-memory runtime host for `@escyezi/zero` static and dynamic plugins.
- * Orchestrates static boot (validate -> plan -> sequential async execute -> freeze bindings),
- * synchronous dynamic hot-swapping (`mount` / `mountAll` / `unmount`), optional static runtime
- * activation (`start`), three-stage reverse `shutdown` (`onStop` -> dynamic unmount -> static `onDispose`),
- * and pure-data lifecycle inspection (`inspect`).
- */
+/** In-memory host for service, task and extension declarations. */
 export interface Host {
-  /** Returns the current monotonic lifecycle phase. */
+  /** Current monotonic lifecycle phase. */
   phase(): HostPhase;
 
-  /**
-   * Returns a deeply frozen, JSON-serializable snapshot of committed host state:
-   * phase, active static plugins, frozen static services, and currently mounted dynamic plugins.
-   * `boot()` is atomic with respect to `inspect()`: `staticPlugins` and `services` stay empty
-   * until static boot succeeds and freezes the service binding table.
-   * Never exposes `ServiceDefinition` object references or service instances, and is safe to call
-   * in all phases (including inside `onEvent` / `onEventError` observer callbacks).
-   */
+  /** Deeply frozen committed state, safe to read even during observer callbacks. */
   inspect(): HostSnapshot;
 
   /**
-   * Boots static plugins in deterministic topological order, freezes the service binding table,
-   * and transitions to `"booted"`.
-   * Rolls back any started units in reverse topological order (LIFO hooks per unit) and transitions
-   * to `"stopped"` on any failure.
-   *
-   * @throws {ZeroError} When called outside `"created"`, inside an observer or busy callback, or when validation, planning, execution, or rollback fails.
+   * Collects declarations once, runs the boot plan and mounts initial extensions.
+   * Use `inspect().plugins` to see which plugins are removable.
+   * @throws {ZeroError} For invalid input, phase, graph or failed rollback. Rejects with the original error on clean rollback.
    */
-  boot(staticPlugins: readonly StaticPluginDefinition[]): Promise<void>;
+  boot(plugins: readonly PluginDefinition[]): Promise<void>;
 
   /**
-   * Executes static `onStart` hooks in deterministic topological + unit FIFO order after static
-   * `boot()` and initial dynamic `mountAll()`, transitioning `"booted" -> "starting" -> "running"`.
-   * On hook failure or external `options.signal` abort, rolls back via 3-stage cleanup
-   * (`onStop` -> dynamic unmount -> static `onDispose`) and transitions to `"stopped"`.
-   * If interrupted by `host.shutdown()`, settles with `ZeroError("START_ABORTED")` after 3-stage shutdown completes.
-   *
-   * @throws {ZeroError} When called outside `"booted"`, re-entered synchronously or from an observer callback, when `options` is invalid, or when startup is aborted or fails/rolls back.
+   * Activates units in topological order. Shutdown interrupts startup after the current hook settles.
+   * @throws {ZeroError} For invalid options, phase, cancellation, or failed rollback.
    */
   start(options?: HostStartOptions): Promise<void>;
 
   /**
-   * Synchronously mounts a single dynamic plugin against the frozen service binding table.
-   * Rolls back the plugin's registered `onDispose` hooks in LIFO order on failure.
-   *
-   * @throws {ZeroError} When called outside `"booted"` or `"running"`, re-entered synchronously or from an observer callback, or when validation/mount/rollback fails.
+   * Mounts one pure extension synchronously.
+   * @throws {ZeroError} For an invalid phase, definition, declaration, or failed rollback.
    */
-  mount(plugin: DynamicPluginDefinition): void;
+  mount(plugin: PluginDefinition): void;
 
   /**
-   * Atomically mounts a batch of dynamic plugins synchronously.
-   * Pre-validates the entire batch with zero side effects before mounting in order;
-   * if any plugin fails, rolls back that plugin and reverse-unmounts all earlier plugins in the batch.
-   *
-   * @throws {ZeroError} When called outside `"booted"` or `"running"`, re-entered synchronously or from an observer callback, or when validation/mount/rollback fails.
+   * Publishes a batch of pure extensions together after all callbacks succeed.
+   * @throws {ZeroError} For an invalid phase, definition, declaration, or failed rollback.
    */
-  mountAll(plugins: readonly DynamicPluginDefinition[]): void;
+  mountAll(plugins: readonly PluginDefinition[]): void;
 
   /**
-   * Synchronously unmounts a dynamic plugin addressed by object reference.
-   * Returns `true` when the plugin was mounted and unmounted, or `false` when not currently mounted.
-   *
-   * @throws {ZeroError} When called outside `"booted"` or `"running"`, re-entered synchronously or from an observer callback, `plugin` is invalid, or cleanup fails.
+   * Detaches the current pure extension with this ID, even after a remount.
+   * Returns true after successful cleanup or false if the ID is absent.
+   * @throws {ZeroError} With `PLUGIN_NOT_REMOVABLE` for a plugin with boot units,
+   * `DISPOSE_FAILED` after detachment if cleanup fails, or for an invalid ID, phase or re-entry.
    */
-  unmount(plugin: DynamicPluginDefinition): boolean;
+  unmount(pluginId: string): boolean;
 
   /**
-   * Reads a static service instance from the frozen binding table by `ServiceDefinition` object reference.
-   *
-   * @throws {ZeroError} When called outside `"booted"`, `"starting"`, or `"running"`, inside an observer callback, `service` is invalid, or no provider exists.
+   * Reads a bound service by token reference.
+   * @throws {ZeroError} For an invalid phase, invalid token or missing service.
    */
   use<T>(service: ServiceDefinition<T>): T;
 
   /**
-   * Reads a static service instance from the frozen binding table by `ServiceDefinition` object reference,
-   * or returns `undefined` if no provider exists.
-   *
-   * @throws {ZeroError} When called outside `"booted"`, `"starting"`, or `"running"`, inside an observer callback, or `service` is invalid.
+   * Reads a service if bound.
+   * @throws {ZeroError} For an invalid phase or token.
    */
   tryUse<T>(service: ServiceDefinition<T>): T | undefined;
 
-  /** Returns a frozen snapshot of currently mounted dynamic plugins in mount order. */
-  mountedPlugins(): readonly DynamicPluginDefinition[];
-
   /**
-   * Performs reverse shutdown:
-   * - `"created"`: validates `options`, transitions synchronously to `"stopped"`, and resolves;
-   * - `"booted"`: skips `onStop` and executes 2-stage teardown (dynamic unmount -> static `onDispose`);
-   * - `"starting"`: aborts in-flight startup, waits for the active `onStart` hook to settle, and executes 3-stage teardown;
-   * - `"running"`: executes 3-stage teardown (`onStop` -> dynamic unmount -> static `onDispose`);
-   * - `"shutting_down"`: validates `options` and shares the in-flight shutdown Promise;
-   * - `"stopped"`: validates `options` and resolves idempotently.
+   * Stops entered units, unmounts extensions, then releases boot resources.
+   * Shutting down before start skips stop hooks. During startup the active hook
+   * receives an abort signal and settles before teardown begins.
+   * Concurrent callers share the same Promise. Repeated shutdown is idempotent.
    *
    * @throws {ZeroError} When called during `"booting"`, re-entered synchronously or from an observer callback, when `options` is invalid, or when any stop/cleanup hook fails (`DISPOSE_FAILED`).
    */
@@ -194,12 +159,8 @@ export function createHost(options?: HostOptions): Host {
     phase.runObserver(fn);
   });
   const registry = createServiceRegistry();
-  const staticRuntime = createStaticRuntime(registry, emit);
-  // Keep this callback in `createHost` scope so `dynamicRuntime` never retains `boot(staticPlugins)` arguments.
-  const isReservedStaticPluginId = (id: string): boolean =>
-    staticRuntime.hasPluginId(id);
-
-  let dynamicRuntime: DynamicRuntime | null = null;
+  const unitRuntime = createUnitRuntime(registry, emit);
+  const plugins = createPluginRegistry();
   let inFlightShutdown: PromiseWithResolvers<void> | null = null;
   let activeStart: ActiveStartSession | null = null;
 
@@ -247,46 +208,111 @@ export function createHost(options?: HostOptions): Host {
     }
   };
 
+  function stageMounts(
+    batch: readonly CollectedPlugin[],
+    pending: PendingPlugin[],
+    operation: "boot" | "mount" | "mountAll",
+  ): void {
+    for (const { pluginId, ref, units, extensions } of batch) {
+      if (extensions.length === 0) {
+        pending.push({ pluginId, ref, removable: false, mount: undefined });
+        continue;
+      }
+      const result = mountRuntime.mount(
+        pluginId,
+        extensions,
+        registry,
+        operation !== "mount",
+        emit,
+      );
+      // Include the current, potentially partial scope in reverse rollback.
+      pending.push({
+        pluginId,
+        ref,
+        removable: units.length === 0,
+        mount: result.record,
+      });
+      if (!result.ok) throw result.error;
+    }
+  }
+
+  function rollbackMounts(pending: PendingPlugin[]): DisposeFailure[] {
+    const failures: DisposeFailure[] = [];
+    while (pending.length) {
+      const { mount } = pending.pop()!;
+      if (mount)
+        failures.push(...mountRuntime.unmount(mount, "rollback", emit));
+    }
+    return failures;
+  }
+
+  function mountPlugins(
+    inputs: readonly PluginDefinition[],
+    operation: "mount" | "mountAll",
+  ): void {
+    const snapshot = assertArray<PluginDefinition>(inputs, operation + "()");
+    const batch = collectPlugins(
+      plugins.validateBatch(snapshot, operation),
+      operation,
+      emit,
+    );
+    const resident = batch.find((p) => p.units.length > 0);
+    if (resident)
+      throw new ZeroError(
+        "PLUGIN_REQUIRES_BOOT",
+        `Plugin "${resident.pluginId}" declares a service or task and requires boot().`,
+        {
+          details: { operation, pluginId: resident.pluginId },
+        },
+      );
+    const pending: PendingPlugin[] = [];
+    try {
+      stageMounts(batch, pending, operation);
+    } catch (error) {
+      throw wrapRollbackError(operation + "()", error, rollbackMounts(pending));
+    }
+    plugins.commit(pending);
+  }
+
   const runTeardown = async (
     includeStop: boolean,
     reason: "rollback" | "shutdown",
     stopSignal: AbortSignal | undefined,
   ): Promise<readonly DisposeFailure[]> => {
-    const currentDynamic = dynamicRuntime!;
-    let stopFailures: readonly DisposeFailure[] = [];
-    let dynamicFailures: readonly DisposeFailure[] = [];
-    let staticFailures: readonly DisposeFailure[] = [];
-
+    const failures: DisposeFailure[] = [];
     try {
-      if (includeStop && staticRuntime.phase() === "running") {
-        // Create a fresh per-teardown AbortSignal when omitted so hooks cannot retain shared globals.
-        const effectiveSignal = stopSignal ?? new AbortController().signal;
-        stopFailures = await staticRuntime.stop(effectiveSignal, reason);
+      if (includeStop) {
+        const signal = stopSignal ?? new AbortController().signal;
+        failures.push(...(await unitRuntime.stop(signal, reason)));
       }
     } finally {
       try {
-        dynamicFailures = currentDynamic.dispose(reason);
+        for (const record of plugins.detachMounts()) {
+          failures.push(...mountRuntime.unmount(record, reason, emit));
+        }
       } finally {
-        dynamicRuntime = null;
-        staticFailures = await staticRuntime.dispose(reason);
+        try {
+          failures.push(...(await unitRuntime.dispose(reason)));
+        } finally {
+          plugins.clear();
+          registry.clear();
+        }
       }
     }
-
-    return [...stopFailures, ...dynamicFailures, ...staticFailures];
+    return failures;
   };
 
   const executeShutdownTeardown = async (
     fromPhase: "booted" | "starting" | "running",
     stopSignal: AbortSignal | undefined,
   ): Promise<readonly DisposeFailure[]> => {
-    const currentDynamic = dynamicRuntime!;
     const includeStop = fromPhase !== "booted";
     emit?.({
       type: "shutdown:start",
       fromPhase,
-      staticStopUnitCount: includeStop ? staticRuntime.stoppableUnitCount() : 0,
-      dynamicCount: currentDynamic.mountedCount(),
-      staticDisposeUnitCount: staticRuntime.disposableUnitCount(),
+      stopUnitCount: includeStop ? unitRuntime.stoppableUnitCount() : 0,
+      mountCount: plugins.mountedCount(),
+      disposeUnitCount: unitRuntime.disposableUnitCount(),
     });
     return runTeardown(includeStop, "shutdown", stopSignal);
   };
@@ -298,37 +324,64 @@ export function createHost(options?: HostOptions): Host {
 
     inspect(): HostSnapshot {
       const currentPhase = phase.phase();
-      // Synchronous boot can freeze the registry before the host commits "booted".
-      const booting = currentPhase === "booting";
+      const hidden = currentPhase === "booting";
       return Object.freeze({
         phase: currentPhase,
-        staticPlugins: booting
-          ? EMPTY_SNAPSHOT_LIST
-          : staticRuntime.pluginIds(),
-        services: booting ? EMPTY_SNAPSHOT_LIST : registry.listServices(),
-        dynamicPlugins:
-          dynamicRuntime?.pluginSnapshots() ?? EMPTY_SNAPSHOT_LIST,
+        plugins: hidden ? EMPTY_SNAPSHOT_LIST : plugins.snapshots(),
+        services: hidden ? EMPTY_SNAPSHOT_LIST : registry.listServices(),
       });
     },
 
-    async boot(
-      staticPlugins: readonly StaticPluginDefinition[],
-    ): Promise<void> {
+    async boot(inputs) {
       phase.runPreflight("boot()", (p) => p === "created");
       phase.transitionTo("booting");
+      const pending: PendingPlugin[] = [];
+      let executing = false;
       try {
-        await staticRuntime.boot(staticPlugins);
-        dynamicRuntime = createDynamicRuntime(
-          registry,
-          isReservedStaticPluginId,
+        // A throwing iterator must still yield a paired boot:start / boot:end.
+        let snapshot: readonly PluginDefinition[] = [];
+        try {
+          snapshot = assertArray<PluginDefinition>(inputs, "boot(plugins)");
+        } finally {
+          emit?.({ type: "boot:start", pluginCount: snapshot.length });
+        }
+        const batch = collectPlugins(
+          plugins.validateBatch(snapshot, "boot"),
+          "boot",
           emit,
         );
-      } catch (error) {
+        const plan = planBoot(batch.flatMap((plugin) => plugin.units));
+        emit?.({
+          type: "boot:plan",
+          pluginIds: batch.map((plugin) => plugin.pluginId),
+          units: buildBootPlanDescriptors(plan),
+        });
+        executing = true;
+        await unitRuntime.execute(plan);
+        registry.freeze();
+        stageMounts(batch, pending, "boot");
+        plugins.commit(pending);
+      } catch (primaryError) {
+        if (executing)
+          emit?.({
+            type: "boot:rollback:start",
+            primaryError,
+            unitCount: unitRuntime.disposableUnitCount(),
+            mountCount: pending.filter((entry) => entry.mount).length,
+          });
+        const failures = rollbackMounts(pending);
+        try {
+          failures.push(...(await unitRuntime.dispose("rollback")));
+        } finally {
+          plugins.clear();
+          registry.clear();
+        }
+        if (executing) emit?.({ type: "boot:rollback:end", failures });
+        const error = wrapRollbackError("boot()", primaryError, failures);
         phase.transitionTo("stopped");
         emit?.({ type: "boot:end", ok: false, error });
         throw error;
       }
-
       phase.transitionTo("booted");
       emit?.({ type: "boot:end", ok: true });
     },
@@ -347,11 +400,11 @@ export function createHost(options?: HostOptions): Host {
       };
       activeStart = session;
 
-      let outcome: StaticStartOutcome = { ok: true };
+      let outcome: StartOutcome = { ok: true };
 
       try {
         phase.transitionTo("starting");
-        outcome = await staticRuntime.start({
+        outcome = await unitRuntime.start({
           signal: cancellation.signal,
           isAborted: () => cancellation.isAborted(),
           resolveError: (hookThrew, hookError) =>
@@ -406,13 +459,12 @@ export function createHost(options?: HostOptions): Host {
       let unexpectedError: { readonly value: unknown } | undefined;
       let finalStartError: unknown = primaryError;
       try {
-        const currentDynamic = dynamicRuntime!;
         emit?.({
           type: "start:rollback:start",
           primaryError,
-          staticStopUnitCount: staticRuntime.stoppableUnitCount(),
-          dynamicCount: currentDynamic.mountedCount(),
-          staticDisposeUnitCount: staticRuntime.disposableUnitCount(),
+          stopUnitCount: unitRuntime.stoppableUnitCount(),
+          mountCount: plugins.mountedCount(),
+          disposeUnitCount: unitRuntime.disposableUnitCount(),
         });
         // Rollback always passes a fresh non-aborted AbortSignal to onStop, never an aborted start signal.
         failures = await runTeardown(true, "rollback", undefined);
@@ -437,24 +489,25 @@ export function createHost(options?: HostOptions): Host {
       throw finalStartError;
     },
 
-    mount(plugin: DynamicPluginDefinition): void {
-      phase.runSyncMutation("mount()", () => {
-        dynamicRuntime!.mount(plugin);
-      });
+    mount(plugin) {
+      phase.runSyncMutation("mount()", () => mountPlugins([plugin], "mount"));
     },
-
-    mountAll(plugins: readonly DynamicPluginDefinition[]): void {
-      phase.runSyncMutation("mountAll()", () => {
-        dynamicRuntime!.mountAll(plugins);
-      });
-    },
-
-    unmount(plugin: DynamicPluginDefinition): boolean {
-      return phase.runSyncMutation("unmount()", () =>
-        dynamicRuntime!.unmount(plugin),
+    mountAll(inputs) {
+      phase.runSyncMutation("mountAll()", () =>
+        mountPlugins(inputs, "mountAll"),
       );
     },
-
+    unmount(pluginId) {
+      return phase.runSyncMutation("unmount()", () => {
+        const id = assertValidId(pluginId, "unmount()", "pluginId");
+        const record = plugins.detach(id);
+        if (!record) return false;
+        const failures = mountRuntime.unmount(record, "unmount", emit);
+        if (failures.length)
+          throw createDisposeError(`unmount("${record.pluginId}")`, failures);
+        return true;
+      });
+    },
     use<T>(service: ServiceDefinition<T>): T {
       return phase.runSyncRead("use()", () =>
         registry.getRequired<T>(service, "host.use()"),
@@ -465,12 +518,6 @@ export function createHost(options?: HostOptions): Host {
       return phase.runSyncRead("tryUse()", () =>
         registry.getOptional<T>(service, "host.tryUse()"),
       );
-    },
-
-    mountedPlugins(): readonly DynamicPluginDefinition[] {
-      return dynamicRuntime
-        ? dynamicRuntime.mountedPlugins()
-        : Object.freeze([]);
     },
 
     shutdown(shutdownOptions?: HostShutdownOptions): Promise<void> {
@@ -495,11 +542,13 @@ export function createHost(options?: HostOptions): Host {
         emit?.({
           type: "shutdown:start",
           fromPhase: "created",
-          staticStopUnitCount: 0,
-          dynamicCount: 0,
-          staticDisposeUnitCount: 0,
+          stopUnitCount: 0,
+          mountCount: 0,
+          disposeUnitCount: 0,
         });
-        void staticRuntime.dispose();
+        void unitRuntime.dispose();
+        plugins.clear();
+        registry.clear();
         emit?.({
           type: "shutdown:end",
           failures: [],

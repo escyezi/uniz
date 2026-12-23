@@ -2,9 +2,9 @@ import type { AnyServiceDefinition, BootContext } from "../layer0/index.ts";
 import { createDuplicateServiceError, ZeroError } from "./errors.ts";
 import type { DepSnapshot } from "./validate.ts";
 
-/** Boot-graph node representing a `boot.provide(service, spec)` declaration. */
-export interface ProvideUnit {
-  readonly kind: "provide";
+/** Boot-graph node representing a `r.service(service, spec)` declaration. */
+export interface ServiceUnit {
+  readonly kind: "service";
   readonly pluginId: string;
   readonly service: AnyServiceDefinition;
   readonly serviceId: string;
@@ -14,11 +14,11 @@ export interface ProvideUnit {
   readonly create: (ctx: BootContext<unknown, unknown>) => unknown;
 }
 
-/** Boot-graph node representing a `boot.run(name, spec)` declaration. */
-export interface RunUnit {
-  readonly kind: "run";
+/** Boot-graph node representing a `r.task(name, spec)` declaration. */
+export interface TaskUnit {
+  readonly kind: "task";
   readonly pluginId: string;
-  readonly runName: string;
+  readonly taskName: string;
   readonly label: string;
   readonly deps: DepSnapshot;
   readonly optDeps: DepSnapshot;
@@ -27,39 +27,37 @@ export interface RunUnit {
   ) => void | Promise<void>;
 }
 
-/** Node in the static boot dependency graph. */
-export type BootUnit = ProvideUnit | RunUnit;
+/** Node in the boot dependency graph. */
+export type BootUnit = ServiceUnit | TaskUnit;
 
 /**
- * Purely validates static boot-unit graph dependencies (provider ref/id uniqueness,
- * per-plugin `boot.run` name uniqueness, required dependency completeness, and effective
+ * Purely validates boot-unit graph dependencies (provider ref/id uniqueness,
+ * per-plugin `r.task` name uniqueness, required dependency completeness, and effective
  * graph acyclicity including registered `optDeps`) and returns a deterministic forward
  * topological execution order.
  *
- * @throws {ZeroError} With `DUPLICATE_SERVICE`, `DUPLICATE_RUN`, `MISSING_DEPENDENCY`, or `DEPENDENCY_CYCLE`.
+ * @throws {ZeroError} With `DUPLICATE_SERVICE`, `DUPLICATE_TASK`, `MISSING_DEPENDENCY`, or `DEPENDENCY_CYCLE`.
  */
-export function planStaticBoot(
-  units: readonly BootUnit[],
-): readonly BootUnit[] {
-  const providerByRef = new Map<AnyServiceDefinition, ProvideUnit>();
-  const providerById = new Map<string, ProvideUnit>();
-  const runNamesByPlugin = new Map<string, Set<string>>();
+export function planBoot(units: readonly BootUnit[]): readonly BootUnit[] {
+  const providerByRef = new Map<AnyServiceDefinition, ServiceUnit>();
+  const providerById = new Map<string, ServiceUnit>();
+  const taskNamesByPlugin = new Map<string, Set<string>>();
 
   for (const unit of units) {
-    if (unit.kind === "run") {
-      let seenNames = runNamesByPlugin.get(unit.pluginId);
+    if (unit.kind === "task") {
+      let seenNames = taskNamesByPlugin.get(unit.pluginId);
       if (seenNames === undefined) {
         seenNames = new Set();
-        runNamesByPlugin.set(unit.pluginId, seenNames);
+        taskNamesByPlugin.set(unit.pluginId, seenNames);
       }
-      if (seenNames.has(unit.runName)) {
+      if (seenNames.has(unit.taskName)) {
         throw new ZeroError(
-          "DUPLICATE_RUN",
-          `Boot run "${unit.runName}" is already registered in plugin "${unit.pluginId}".`,
-          { details: { runName: unit.runName, pluginId: unit.pluginId } },
+          "DUPLICATE_TASK",
+          `Task "${unit.taskName}" is already registered in plugin "${unit.pluginId}".`,
+          { details: { taskName: unit.taskName, pluginId: unit.pluginId } },
         );
       }
-      seenNames.add(unit.runName);
+      seenNames.add(unit.taskName);
       continue;
     }
 
@@ -88,10 +86,10 @@ export function planStaticBoot(
   }
 
   // Resolve effective dependency edges upfront: all `deps` plus registered `optDeps`.
-  const edges = new Map<BootUnit, readonly ProvideUnit[]>();
+  const edges = new Map<BootUnit, readonly ServiceUnit[]>();
   for (const unit of units) {
-    const upstreams: ProvideUnit[] = [];
-    const seen = new Set<ProvideUnit>();
+    const upstreams: ServiceUnit[] = [];
+    const seen = new Set<ServiceUnit>();
 
     for (const [key, dep] of unit.deps) {
       const upstream = providerByRef.get(dep.ref);
@@ -114,7 +112,7 @@ export function planStaticBoot(
         }
         throw new ZeroError(
           "MISSING_DEPENDENCY",
-          `${unit.label} requires service "${dep.id}" (deps.${key}), which has no static provider.`,
+          `${unit.label} requires service "${dep.id}" (deps.${key}), which has no provider.`,
           {
             details: {
               unitLabel: unit.label,
@@ -155,11 +153,11 @@ export function planStaticBoot(
     if (state === 1) {
       const cycleStart = stack.indexOf(unit);
       const cycle = [...stack.slice(cycleStart), unit].map((item) =>
-        item.kind === "provide" ? item.serviceId : item.label,
+        item.kind === "service" ? item.serviceId : item.label,
       );
       throw new ZeroError(
         "DEPENDENCY_CYCLE",
-        `Static dependency cycle detected: ${cycle.join(" -> ")}.`,
+        `Boot dependency cycle detected: ${cycle.join(" -> ")}.`,
         { details: { cycle } },
       );
     }

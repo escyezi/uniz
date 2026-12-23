@@ -1,13 +1,12 @@
+import { testPlugin, testExtension } from "../fixtures.ts";
 import { describe, expect, test } from "bun:test";
 import {
-  type BootRegisterContext,
+  type Registrar,
   createDerived,
   createEventBus,
   createHost,
-  defineDynamicPlugin,
   defineEventBus,
   defineService,
-  defineStaticPlugin,
   type DisposeScope,
   type EventBus,
   type EventBusDefinition,
@@ -1124,17 +1123,15 @@ describe("layer2/event_bus validation, adversarial single-read, re-entrant onDis
       (def as unknown as Record<string, unknown>)["id"] = "tampered";
     }).toThrow(TypeError);
 
-    // attach() invalid boot & single-read boot.provide preserving `this`.
-    expect(() => def.attach(null as unknown as BootRegisterContext)).toThrow(
-      TypeError,
-    );
+    // attach() invalid boot & single-read boot.service preserving `this`.
+    expect(() => def.attach(null as unknown as Registrar)).toThrow(TypeError);
     expect(() =>
-      def.attach({ provide: "bad" } as unknown as BootRegisterContext),
+      def.attach({ service: "bad" } as unknown as Registrar),
     ).toThrow(TypeError);
     let provideReads = 0;
     let providedService: unknown;
     const fakeBoot = {
-      get provide() {
+      get service() {
         provideReads += 1;
         return provideReads === 1
           ? function (this: unknown, svc: unknown) {
@@ -1145,7 +1142,7 @@ describe("layer2/event_bus validation, adversarial single-read, re-entrant onDis
       },
     };
     const { attach, on, use } = def;
-    attach(fakeBoot as unknown as BootRegisterContext);
+    attach(fakeBoot as unknown as Registrar);
     expect(provideReads).toBe(1);
     expect(providedService).toBe(def.service);
 
@@ -1315,7 +1312,7 @@ describe("layer2/event_bus GC reclamation", () => {
     const busDef = defineEventBus<SampleEvents>("gc:events");
     const host = createHost();
     await host.boot([
-      defineStaticPlugin("core", (boot) => {
+      testPlugin("core", (boot) => {
         busDef.attach(boot);
       }),
     ]);
@@ -1330,7 +1327,7 @@ describe("layer2/event_bus GC reclamation", () => {
         if (i % 50 === 0) {
           refs.push(trackRef(`swap-${i}`, cargo));
         }
-        return defineDynamicPlugin(`dyn-${i}`, (ctx) => {
+        return testExtension(`dyn-${i}`, (ctx) => {
           busDef.on(ctx, "count", (n) => {
             if (cargo.id < 0) {
               throw new Error(String(n));
@@ -1342,7 +1339,7 @@ describe("layer2/event_bus GC reclamation", () => {
       host.mount(plugin);
       expect(derived.get()).toBe(1);
       await bus.emit("count", i);
-      host.unmount(plugin);
+      host.unmount(plugin.id);
       expect(derived.get()).toBe(0);
     }
 
@@ -1352,19 +1349,19 @@ describe("layer2/event_bus GC reclamation", () => {
 });
 
 describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", () => {
-  test("supports static boot.run, static boot.provide (with LIFO teardown), dynamic mount/hot-swap, and two-phase shutdown", async () => {
+  test("supports boot.task, boot.service (with LIFO teardown), extension mount/hot-swap, and two-phase shutdown", async () => {
     const roomEvents = defineEventBus<SampleEvents>("uni:room-events");
     const auditService = defineService<{ readonly records: readonly string[] }>(
       "uni:audit",
     );
     const lifecycleLog: string[] = [];
 
-    const corePlugin = defineStaticPlugin("core", (boot) => {
+    const corePlugin = testPlugin("core", (boot) => {
       roomEvents.attach(boot);
 
-      // Static boot.provide: register resource disposal BEFORE subscribing so LIFO
+      // Service: register resource disposal BEFORE subscribing so LIFO
       // unsubscribes before releasing the resource on shutdown.
-      boot.provide(auditService, {
+      boot.service(auditService, {
         deps: { events: roomEvents.service },
         create: (ctx) => {
           const records: string[] = [];
@@ -1372,7 +1369,7 @@ describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", ()
             lifecycleLog.push("audit:close-resource");
           });
           ctx.deps.events.on(ctx, "turn:settled", (payload) => {
-            records.push(`static-provide:${payload.roomId}:${payload.ok}`);
+            records.push(`static-service:${payload.roomId}:${payload.ok}`);
           });
           ctx.onDispose(() => {
             lifecycleLog.push(
@@ -1383,8 +1380,8 @@ describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", ()
         },
       });
 
-      // Static boot.run subscriber using native Layer 0 deps.
-      boot.run("static-metrics", {
+      // Boot task subscriber using native Layer 0 deps.
+      boot.task("static-metrics", {
         deps: { events: roomEvents.service },
         execute: (ctx) => {
           ctx.deps.events.on(ctx, "turn:settled", (payload) => {
@@ -1407,14 +1404,14 @@ describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", ()
     const audit = host.use(auditService);
     expect(bus.size).toBe(2);
 
-    // Dynamic plugin subscribes via one-line def.on(ctx, ...) and reads via def.use(ctx).
-    const dynV1 = defineDynamicPlugin("notifier", (ctx) => {
+    // Extension subscribes via one-line def.on(ctx, ...) and reads via def.use(ctx).
+    const dynV1 = testExtension("notifier", (ctx) => {
       expect(roomEvents.use(ctx)).toBe(bus);
       roomEvents.on(ctx, "turn:settled", (payload) => {
         lifecycleLog.push(`dyn-v1:${payload.roomId}`);
       });
     });
-    const dynV2 = defineDynamicPlugin("notifier", (ctx) => {
+    const dynV2 = testExtension("notifier", (ctx) => {
       roomEvents.on(ctx, "turn:settled", (payload) => {
         lifecycleLog.push(`dyn-v2:${payload.roomId}`);
       });
@@ -1423,21 +1420,21 @@ describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", ()
     host.mount(dynV1);
     expect(bus.size).toBe(3);
     await bus.emit("turn:settled", { roomId: "r1", ok: true });
-    expect(audit.records).toEqual(["static-provide:r1:true"]);
+    expect(audit.records).toEqual(["static-service:r1:true"]);
     expect(lifecycleLog).toEqual(["static-run:r1", "dyn-v1:r1"]);
 
     // Hot swap v1 -> v2 without restarting host.
     lifecycleLog.length = 0;
-    host.unmount(dynV1);
+    host.unmount(dynV1.id);
     host.mount(dynV2);
     await bus.emit("turn:settled", { roomId: "r2", ok: false });
     expect(audit.records).toEqual([
-      "static-provide:r1:true",
-      "static-provide:r2:false",
+      "static-service:r1:true",
+      "static-service:r2:false",
     ]);
     expect(lifecycleLog).toEqual(["static-run:r2", "dyn-v2:r2"]);
 
-    // Shutdown: Phase 1 unmounts dynamic plugins, Phase 2 disposes static units in reverse topological + LIFO order.
+    // Shutdown: Phase 1 unmounts extensions, Phase 2 disposes boot units in reverse topological + LIFO order.
     lifecycleLog.length = 0;
     await host.shutdown();
     expect(bus.size).toBe(0);
@@ -1449,7 +1446,7 @@ describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", ()
     ]);
   });
 
-  test("isolates multiple Hosts sharing one defineEventBus blueprint, including custom native boot.provide with Host-scoped onError", async () => {
+  test("isolates multiple Hosts sharing one defineEventBus blueprint, including custom native boot.service with Host-scoped onError", async () => {
     const sharedDef = defineEventBus<SampleEvents>("shared:events");
     const loggerService = defineService<{ warn(msg: string): void }>(
       "app:logger",
@@ -1460,21 +1457,21 @@ describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", ()
     const hostB = createHost();
 
     await hostA.boot([
-      defineStaticPlugin("a", (boot) => {
+      testPlugin("a", (boot) => {
         sharedDef.attach(boot);
       }),
     ]);
 
     await hostB.boot([
-      defineStaticPlugin("b", (boot) => {
-        boot.provide(loggerService, {
+      testPlugin("b", (boot) => {
+        boot.service(loggerService, {
           create: () => ({
             warn(msg) {
               warnings.push(msg);
             },
           }),
         });
-        boot.provide(sharedDef.service, {
+        boot.service(sharedDef.service, {
           deps: { logger: loggerService },
           create: ({ deps: { logger } }) =>
             createEventBus<SampleEvents>({
@@ -1489,7 +1486,7 @@ describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", ()
     const seenA: number[] = [];
     const seenB: number[] = [];
     hostA.mount(
-      defineDynamicPlugin("pA", (ctx) => {
+      testExtension("pA", (ctx) => {
         sharedDef.on(ctx, "count", (n) => {
           seenA.push(n);
           throw new Error("a-fail");
@@ -1497,7 +1494,7 @@ describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", ()
       }),
     );
     hostB.mount(
-      defineDynamicPlugin("pB", (ctx) => {
+      testExtension("pB", (ctx) => {
         sharedDef.on(ctx, "count", (n) => {
           seenB.push(n);
           throw new Error("b-fail");
@@ -1530,7 +1527,7 @@ describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", ()
     const dupHost = createHost();
     const dupErr = await catchRejection(
       dupHost.boot([
-        defineStaticPlugin("dup", (boot) => {
+        testPlugin("dup", (boot) => {
           busDef.attach(boot);
           busDef.attach(boot);
         }),
@@ -1544,7 +1541,7 @@ describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", ()
     await emptyHost.boot([]);
     try {
       emptyHost.mount(
-        defineDynamicPlugin("missing-on", (ctx) => {
+        testExtension("missing-on", (ctx) => {
           busDef.on(ctx, "ping", () => {});
         }),
       );
@@ -1555,7 +1552,7 @@ describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", ()
     }
     try {
       emptyHost.mount(
-        defineDynamicPlugin("missing-use", (ctx) => {
+        testExtension("missing-use", (ctx) => {
           busDef.use(ctx);
         }),
       );
@@ -1571,9 +1568,9 @@ describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", ()
     const failBootHost = createHost();
     const bootErr = await catchRejection(
       failBootHost.boot([
-        defineStaticPlugin("rollback-boot", (boot) => {
+        testPlugin("rollback-boot", (boot) => {
           busDef.attach(boot);
-          boot.run("sub-first", {
+          boot.task("sub-first", {
             deps: { events: busDef.service },
             execute: (ctx) => {
               capturedBus = ctx.deps.events;
@@ -1581,7 +1578,7 @@ describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", ()
               expect(ctx.deps.events.size).toBe(1);
             },
           });
-          boot.run("fail-second", {
+          boot.task("fail-second", {
             deps: { events: busDef.service },
             execute: () => {
               throw new Error("boot boom");
@@ -1593,17 +1590,17 @@ describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", ()
     expect((bootErr as Error).message).toBe("boot boom");
     expect(capturedBus?.size).toBe(0);
 
-    // Revoked BootRegisterContext, BootContext, and MountContext -> CONTEXT_REVOKED.
-    let leakedBoot: BootRegisterContext | undefined;
+    // Revoked Registrar, BootContext, and MountContext -> CONTEXT_REVOKED.
+    let leakedBoot: Registrar | undefined;
     let leakedMount: MountContext | undefined;
     let leakedBootScope: DisposeScope | undefined;
 
     const host = createHost();
     await host.boot([
-      defineStaticPlugin("core", (boot) => {
+      testPlugin("core", (boot) => {
         leakedBoot = boot;
         busDef.attach(boot);
-        boot.run("capture-boot-ctx", {
+        boot.task("capture-boot-ctx", {
           deps: { events: busDef.service },
           execute: (ctx) => {
             leakedBootScope = ctx;
@@ -1623,7 +1620,7 @@ describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", ()
     }
 
     host.mount(
-      defineDynamicPlugin("capture-mount", (ctx) => {
+      testExtension("capture-mount", (ctx) => {
         leakedMount = ctx;
         busDef.on(ctx, "count", () => {});
       }),
@@ -1648,7 +1645,7 @@ describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", ()
     // Dynamic mount & mountAll failure rollbacks remove all partial subscriptions.
     expect(() =>
       host.mount(
-        defineDynamicPlugin("bad-mount", (ctx) => {
+        testExtension("bad-mount", (ctx) => {
           busDef.on(ctx, "ping", () => {});
           throw new Error("mount failed");
         }),
@@ -1657,10 +1654,10 @@ describe("layer2/event_bus integration with Layer 1 Host (static + dynamic)", ()
     expect(bus.size).toBe(1);
     expect(bus.listenerCount("ping")).toBe(0);
 
-    const batch1 = defineDynamicPlugin("batch1", (ctx) => {
+    const batch1 = testExtension("batch1", (ctx) => {
       busDef.on(ctx, "ping", () => {});
     });
-    const batch2 = defineDynamicPlugin("batch2", (ctx) => {
+    const batch2 = testExtension("batch2", (ctx) => {
       busDef.on(ctx, "ping", () => {});
       throw new Error("batch failed");
     });
@@ -1761,7 +1758,7 @@ describe("layer2/event_bus compile-time type contracts", () => {
       void def.emit(ctx, "ping", undefined);
 
       // @ts-expect-error attach() takes strictly one parameter
-      def.attach({} as BootRegisterContext, {});
+      def.attach({} as Registrar, {});
 
       // @ts-expect-error EventBusDefinition.on() rejects mismatched listener payload type
       def.on(ctx, "started", (_payload: number) => {});

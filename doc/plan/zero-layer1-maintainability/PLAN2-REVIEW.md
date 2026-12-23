@@ -88,12 +88,12 @@ await host.shutdown();
 
 ### 3.2 P1　收敛启动结果与取消状态
 
-- [x] **让 Host 只处理一种启动结果。** [StaticStartOutcome](../../../packages/zero/src/layer1/static_runtime.ts#L53-L55) 只保留成功分支 `{ ok: true }` 和失败分支 `{ ok: false, error: unknown }`。[Host.start](../../../packages/zero/src/layer1/host.ts#L340-L405) 在 `catch` 中写入失败结果，移除 `execThrew` 和 `execThrowError`。保留 [resolveUnitError](../../../packages/zero/src/layer1/start_cancellation.ts#L218-L230) 的 `hookThrew` 与 `hookError`，以便在停机抢占时区分未抛错和 `throw undefined`。同步更新静态运行时测试中的返回值断言。
+- [x] **让 Host 只处理一种启动结果。** [StaticStartOutcome](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/src/layer1/static_runtime.ts#L53-L55) 只保留成功分支 `{ ok: true }` 和失败分支 `{ ok: false, error: unknown }`。[Host.start](../../../packages/zero/src/layer1/host.ts#L340-L405) 在 `catch` 中写入失败结果，移除 `execThrew` 和 `execThrowError`。保留 [resolveUnitError](../../../packages/zero/src/layer1/start_cancellation.ts#L218-L230) 的 `hookThrew` 与 `hookError`，以便在停机抢占时区分未抛错和 `throw undefined`。同步更新静态运行时测试中的返回值断言。
 - [x] **只记录一次停机抢占。** 用 [shutdownAbortError](../../../packages/zero/src/layer1/start_cancellation.ts#L120-L128) 是否存在判断抢占，移除 `shutdownInterrupted`。在 `interruptByShutdown()` 内先记录错误再触发中止，确保同步监听器能观察到抢占。保留携带独立 `cause` 的最终错误缓存，避免重复包装和自引用。
 - [x] **简化错误构造和解绑。** [取消模块](../../../packages/zero/src/layer1/start_cancellation.ts#L104-L210) 统一构造停机中断错误。外部取消的 `cause` 优先取钩子抛出值，否则取可读的信号原因。保留 `hasCause` 以区分缺少该属性和显式 `cause: undefined`。抢占时先保存 controller，再复用 `dispose()` 解绑，最后调用已保存的 controller 中止启动。
-- [x] **按需统计事件数据。** 将 [startUnitCount 的遍历](../../../packages/zero/src/layer1/static_runtime.ts#L492-L503) 放入 `if (emit)`。仅有 `onStop` 的单元不计入 `start:start.unitCount`，仍须记录其进入顺序并参与逆序清理。
+- [x] **按需统计事件数据。** 将 [startUnitCount 的遍历](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/src/layer1/static_runtime.ts#L492-L503) 放入 `if (emit)`。仅有 `onStop` 的单元不计入 `start:start.unitCount`，仍须记录其进入顺序并参与逆序清理。
 
-重点复跑 [启动取消](../../../packages/zero/test/layer1/start_cancellation_test.ts)、[静态运行时](../../../packages/zero/test/layer1/static_runtime_test.ts) 和 [Host 启动](../../../packages/zero/test/layer1/host_start_test.ts) 用例。最终信号复检、解绑和提交 `running` 之间不增加异步等待。
+重点复跑 [启动取消](../../../packages/zero/test/layer1/start_cancellation_test.ts)、[静态运行时](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/test/layer1/static_runtime_test.ts) 和 [Host 启动](../../../packages/zero/test/layer1/host_start_test.ts) 用例。最终信号复检、解绑和提交 `running` 之间不增加异步等待。
 
 ### 3.3 P2　统一停机结果，保留各路径的事件顺序
 
@@ -103,7 +103,7 @@ await host.shutdown();
 
 ### 3.4 P2　局部去重
 
-- [x] **静态插件数组只做一次防御性复制。** 收口到 [static_runtime.ts](../../../packages/zero/src/layer1/static_runtime.ts#L311-L333) 的 `boot()` 内单次调用 [assertArray](../../../packages/zero/src/layer1/validate.ts#L44-L53) 并发射 `boot:start`，同步消除 R2-b 的迭代器抛错同步收敛不一致，保留独立调用静态运行时与 `mountAll` 时的输入保护。
+- [x] **静态插件数组只做一次防御性复制。** 收口到 [static_runtime.ts](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/src/layer1/static_runtime.ts#L311-L333) 的 `boot()` 内单次调用 [assertArray](../../../packages/zero/src/layer1/validate.ts#L44-L53) 并发射 `boot:start`，同步消除 R2-b 的迭代器抛错同步收敛不一致，保留独立调用静态运行时与 `mountAll` 时的输入保护。
 - [ ] **简化错误冻结分支（按 [PLAN2-REVIEW-FIX.md](./PLAN2-REVIEW-FIX.md) 明确跳过）。** [freezeDisposeFailure](../../../packages/zero/src/layer1/errors.ts#L166-L179) 中双静态分支用于满足严格 TS 判别联合收窄，保留现状避免引入类型断言或变更公开联合类型。
 - [x] **复用观察者配置类型。** 移除 `ValidatedHostOptions`，[observer.ts](../../../packages/zero/src/layer1/observer.ts#L246-L328) 直接复用 `HostOptions`，保留运行时校验、属性单次读取和回调快照。
 - [x] **提取共同守卫。** [phase.ts](../../../packages/zero/src/layer1/phase.ts#L120-L195) 提取 `assertCanEnter` 与 `isSyncMutationPhase` 供 `runPreflight` 与 `runSyncMutation` 复用，保持 `observer > phase > syncBusy` 优先级与 `runSyncRead` 嵌套读语义。

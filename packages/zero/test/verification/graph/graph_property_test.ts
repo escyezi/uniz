@@ -3,12 +3,12 @@ import {
   type BootContext,
   createHost,
   defineService,
-  defineStaticPlugin,
+  type PluginDefinition,
   type ServiceDefinition,
-  type StaticPluginDefinition,
 } from "../../../src/index.ts";
-import { type BootUnit, planStaticBoot } from "../../../src/layer1/planner.ts";
+import { type BootUnit, planBoot } from "../../../src/layer1/planner.ts";
 import type { DepSnapshot } from "../../../src/layer1/validate.ts";
+import { testExtension, testPlugin } from "../../fixtures.ts";
 import {
   expectRejectCode,
   expectZeroError,
@@ -21,7 +21,7 @@ type GraphShape =
 
 interface GraphNode {
   readonly id: string;
-  readonly kind: "provide" | "run";
+  readonly kind: "service" | "task";
   readonly pluginId: string;
   readonly service?: Service;
   deps: DepEntry[];
@@ -101,13 +101,13 @@ function context(seed: number, index: number): string {
 }
 
 function unitLabel(node: GraphNode): string {
-  return node.kind === "provide"
+  return node.kind === "service"
     ? `service "${node.service!.id}" (plugin "${node.pluginId}")`
-    : `boot.run "run_${node.id}" (plugin "${node.pluginId}")`;
+    : `r.task "run_${node.id}" (plugin "${node.pluginId}")`;
 }
 
 function cycleLabel(node: GraphNode): string {
-  return node.kind === "provide" ? node.service!.id : unitLabel(node);
+  return node.kind === "service" ? node.service!.id : unitLabel(node);
 }
 
 function depSnapshot(entries: readonly DepEntry[]): DepSnapshot {
@@ -121,18 +121,18 @@ function toBootUnit(node: GraphNode): BootUnit {
     deps: depSnapshot(node.deps),
     optDeps: depSnapshot(node.optDeps),
   };
-  return node.kind === "provide"
+  return node.kind === "service"
     ? {
         ...common,
-        kind: "provide",
+        kind: "service",
         service: node.service!,
         serviceId: node.service!.id,
         create: () => node.id,
       }
     : {
         ...common,
-        kind: "run",
-        runName: `run_${node.id}`,
+        kind: "task",
+        taskName: `run_${node.id}`,
         execute: () => {},
       };
 }
@@ -140,7 +140,7 @@ function toBootUnit(node: GraphNode): BootUnit {
 function providerMap(nodes: readonly GraphNode[]): Map<Service, GraphNode> {
   const providers = new Map<Service, GraphNode>();
   for (const node of nodes) {
-    if (node.kind === "provide") providers.set(node.service!, node);
+    if (node.kind === "service") providers.set(node.service!, node);
   }
   return providers;
 }
@@ -177,12 +177,12 @@ function makeDag(
   const providers: GraphNode[] = [];
 
   for (let i = 0; i < size; i++) {
-    const kind = provideOnly || i === 0 || rng.bool(0.65) ? "provide" : "run";
+    const kind = provideOnly || i === 0 || rng.bool(0.65) ? "service" : "task";
     const node: GraphNode = {
       id: `u${i}`,
       kind,
       pluginId: `p${rng.int(0, pluginCount - 1)}`,
-      ...(kind === "provide"
+      ...(kind === "service"
         ? { service: defineService<unknown>(`g${seed}:s${i}`) }
         : {}),
       deps: [],
@@ -201,7 +201,7 @@ function makeDag(
         selected = providers.length > 0 ? [providers[0]!] : [];
       } else if (i % 4 === 3) {
         const previous = [nodes[i - 2], nodes[i - 1]].filter(
-          (candidate): candidate is GraphNode => candidate?.kind === "provide",
+          (candidate): candidate is GraphNode => candidate?.kind === "service",
         );
         selected = previous.length > 0 ? previous : providers.slice(0, 1);
       }
@@ -240,7 +240,7 @@ function makeDag(
     }
 
     nodes.push(node);
-    if (node.kind === "provide") providers.push(node);
+    if (node.kind === "service") providers.push(node);
   }
 
   return rng.shuffle(nodes);
@@ -280,25 +280,25 @@ type UnitCallback = (
   ctx: BootContext<unknown, unknown>,
 ) => unknown;
 
-function toStaticPlugins(
+function toBootDefinitions(
   nodes: readonly GraphNode[],
   callback: UnitCallback = (node) => node.id,
-): StaticPluginDefinition[] {
+): PluginDefinition[] {
   const pluginIds = [...new Set(nodes.map((node) => node.pluginId))];
   return pluginIds.map((pluginId) =>
-    defineStaticPlugin(pluginId, (boot) => {
+    testPlugin(pluginId, (boot) => {
       for (const node of nodes.filter((item) => item.pluginId === pluginId)) {
         const spec = {
           deps: Object.fromEntries(node.deps),
           optDeps: Object.fromEntries(node.optDeps),
         };
-        if (node.kind === "provide") {
-          boot.provide(node.service!, {
+        if (node.kind === "service") {
+          boot.service(node.service!, {
             ...spec,
             create: (ctx) => callback(node, ctx),
           });
         } else {
-          boot.run(`run_${node.id}`, {
+          boot.task(`run_${node.id}`, {
             ...spec,
             execute: ((ctx: BootContext<unknown, unknown>) =>
               callback(node, ctx)) as (
@@ -309,6 +309,24 @@ function toStaticPlugins(
       }
     }),
   );
+}
+
+async function expectBootRejectedBeforeExecution(
+  nodes: readonly GraphNode[],
+  code: "DEPENDENCY_CYCLE" | "MISSING_DEPENDENCY",
+  label: string,
+): Promise<void> {
+  const host = createHost();
+  const executed: string[] = [];
+  const plugins = toBootDefinitions(nodes, (node) => {
+    executed.push(node.id);
+    return node.id;
+  });
+  const extension = testExtension("ext", () => executed.push("ext"));
+
+  await expectRejectCode(host.boot([extension, ...plugins]), code);
+  expect(executed, label).toEqual([]);
+  expect(host.phase(), label).toBe("stopped");
 }
 
 function expectedHookOrder(nodes: readonly GraphNode[]): string[] {
@@ -331,7 +349,7 @@ async function verifyEndToEnd(
 ): Promise<void> {
   const label = context(seed, sample);
   const nodes = collectedNodes(sourceNodes);
-  const planned = planStaticBoot(nodes.map(toBootUnit));
+  const planned = planBoot(nodes.map(toBootUnit));
   const plannedNodes = planned.map((unit) =>
     nodes.find((node) => unitLabel(node) === unit.label)!,
   );
@@ -351,7 +369,7 @@ async function verifyEndToEnd(
   let failureIndex = injectFailure ? seed % plannedNodes.length : -1;
   if (failureMode === 2) {
     const provideIndexes = plannedNodes.flatMap((node, index) =>
-      node.kind === "provide" ? [index] : [],
+      node.kind === "service" ? [index] : [],
     );
     failureIndex = provideIndexes[seed % provideIndexes.length]!;
   }
@@ -406,7 +424,7 @@ async function verifyEndToEnd(
         }
         if (hookIndex === 0) {
           disposed.add(node.id);
-          if (node.kind === "provide") alive.delete(node.id);
+          if (node.kind === "service") alive.delete(node.id);
         }
       });
     }
@@ -417,7 +435,7 @@ async function verifyEndToEnd(
         if (failureMode === 2) return undefined;
         throw primary;
       }
-      if (node.kind === "provide") {
+      if (node.kind === "service") {
         alive.add(node.id);
         return { value: node.id };
       }
@@ -434,7 +452,7 @@ async function verifyEndToEnd(
   };
 
   const host = createHost();
-  const plugins = toStaticPlugins(nodes, callback);
+  const plugins = toBootDefinitions(nodes, callback);
   if (!injectFailure) {
     await host.boot(plugins);
     expect(startOrder, label).toEqual(plannedNodes.map((node) => node.id));
@@ -491,7 +509,7 @@ function makeCycleGraph(seed: number, variant: number): GraphNode[] {
     const id = `u${nextId++}`;
     const node: GraphNode = {
       id,
-      kind: "provide",
+      kind: "service",
       pluginId: `p${nextId % 3}`,
       service: defineService<unknown>(`c${seed}:s${id}`),
       deps: [],
@@ -523,7 +541,7 @@ function makeCycleGraph(seed: number, variant: number): GraphNode[] {
     addCycle(rng.int(2, 12), "mixed");
     const entry: GraphNode = {
       id: `u${nextId++}`,
-      kind: "run",
+      kind: "task",
       pluginId: "entry",
       deps: [["entry", nodes[0]!.service!]],
       optDeps: [],
@@ -546,7 +564,7 @@ function makeMissingDependencyGraph(
   const nodes = makeDag(seed, 12 + (sample % 4), undefined, true);
   const consumer: GraphNode = {
     id: "missing_consumer",
-    kind: "run",
+    kind: "task",
     pluginId: "missing_consumer",
     deps: nodes
       .slice(0, 3)
@@ -556,7 +574,7 @@ function makeMissingDependencyGraph(
   nodes.push(consumer);
   const referencedProviders = nodes.filter(
     (provider) =>
-      provider.kind === "provide" &&
+      provider.kind === "service" &&
       nodes.some((node) =>
         node.deps.some(([, service]) => service === provider.service),
       ),
@@ -572,7 +590,7 @@ function makeMissingDependencyGraph(
     for (const original of removed) {
       result.push({
         id: `forged_${original.id}`,
-        kind: "provide",
+        kind: "service",
         pluginId: `forged_plugin_${original.id}`,
         service: defineService<unknown>(original.service!.id),
         deps: [],
@@ -583,7 +601,7 @@ function makeMissingDependencyGraph(
   if (sample % 3 === 0) {
     const cyclic: GraphNode = {
       id: "cycle_with_missing",
-      kind: "provide",
+      kind: "service",
       pluginId: "cycle_with_missing",
       service: defineService<unknown>(`m${seed}:cycle`),
       deps: [],
@@ -602,7 +620,7 @@ describe("layer1 static graph property verification", () => {
       const seed = sampleSeed(1, i);
       const nodes = makeDag(seed, NODE_SIZES[i % NODE_SIZES.length]!);
       const units = nodes.map(toBootUnit);
-      const planned = planStaticBoot(units);
+      const planned = planBoot(units);
       assertPermutationAndTopology(nodes, units, planned, context(seed, i));
     }
   });
@@ -624,8 +642,8 @@ describe("layer1 static graph property verification", () => {
         }),
       );
       const units = independent.map(toBootUnit);
-      const first = planStaticBoot(units);
-      const second = planStaticBoot(units);
+      const first = planBoot(units);
+      const second = planBoot(units);
       expect(first, context(seed, i)).toEqual(second);
       expect(first, context(seed, i)).toEqual(units);
 
@@ -659,7 +677,7 @@ describe("layer1 static graph property verification", () => {
       const nodeByUnit = new Map(
         mergedUnits.map((unit, index) => [unit, merged[index]!]),
       );
-      const order = planStaticBoot(mergedUnits);
+      const order = planBoot(mergedUnits);
       const componentSequence = order.map((unit) =>
         componentByNode.get(nodeByUnit.get(unit)!)!,
       );
@@ -672,7 +690,7 @@ describe("layer1 static graph property verification", () => {
       assertPermutationAndTopology(
         merged,
         mergedUnits,
-        planStaticBoot(mergedUnits),
+        planBoot(mergedUnits),
         context(seed, i),
       );
     }
@@ -683,12 +701,12 @@ describe("layer1 static graph property verification", () => {
     for (let i = 0; i < count; i++) {
       const seed = sampleSeed(3, i);
       const original = makeDag(seed, NODE_SIZES[(i + 2) % NODE_SIZES.length]!);
-      const baseline = planStaticBoot(original.map(toBootUnit)).map(
+      const baseline = planBoot(original.map(toBootUnit)).map(
         (unit) => unit.label,
       );
       const forged = new Map(
         original
-          .filter((node) => node.kind === "provide")
+          .filter((node) => node.kind === "service")
           .map(
             (node) =>
               [node.id, defineService<unknown>(node.service!.id)] as const,
@@ -703,7 +721,7 @@ describe("layer1 static graph property verification", () => {
         const target = rng.pick(mutated);
         target.optDeps.push([`injected_${nodeId}`, service]);
       }
-      const planned = planStaticBoot(mutated.map(toBootUnit));
+      const planned = planBoot(mutated.map(toBootUnit));
       expect(
         planned.map((unit) => unit.label),
         context(seed, i),
@@ -713,7 +731,7 @@ describe("layer1 static graph property verification", () => {
         const forgedServices = new Set(forged.values());
         const host = createHost();
         await host.boot(
-          toStaticPlugins(mutated, (node, ctx) => {
+          toBootDefinitions(mutated, (node, ctx) => {
             const optional = ctx.optDeps as Record<string, unknown>;
             for (const [key, service] of node.optDeps) {
               if (forgedServices.has(service)) {
@@ -745,7 +763,7 @@ describe("layer1 static graph property verification", () => {
       const seed = sampleSeed(5, i);
       const nodes = makeCycleGraph(seed, i % 6);
       const error = expectZeroError(
-        () => planStaticBoot(nodes.map(toBootUnit)),
+        () => planBoot(nodes.map(toBootUnit)),
         "DEPENDENCY_CYCLE",
       );
       const cycle = error.details?.cycle;
@@ -768,23 +786,15 @@ describe("layer1 static graph property verification", () => {
         ).toBe(true);
       }
       expect(error.message, context(seed, i)).toBe(
-        `Static dependency cycle detected: ${cycle!.join(" -> ")}.`,
+        `Boot dependency cycle detected: ${cycle!.join(" -> ")}.`,
       );
 
       if (i % 20 === 0) {
-        let executions = 0;
-        const host = createHost();
-        await expectRejectCode(
-          host.boot(
-            toStaticPlugins(nodes, (node) => {
-              executions++;
-              return node.id;
-            }),
-          ),
+        await expectBootRejectedBeforeExecution(
+          nodes,
           "DEPENDENCY_CYCLE",
+          context(seed, i),
         );
-        expect(executions, context(seed, i)).toBe(0);
-        expect(host.phase(), context(seed, i)).toBe("stopped");
       }
     }
   });
@@ -795,7 +805,7 @@ describe("layer1 static graph property verification", () => {
       const seed = sampleSeed(6, i);
       const { nodes, sameId } = makeMissingDependencyGraph(seed, i);
       const error = expectZeroError(
-        () => planStaticBoot(nodes.map(toBootUnit)),
+        () => planBoot(nodes.map(toBootUnit)),
         "MISSING_DEPENDENCY",
       );
       expect(error.message, context(seed, i)).toContain("service");
@@ -808,23 +818,15 @@ describe("layer1 static graph property verification", () => {
           context(seed, i),
         ).toBeDefined();
       } else {
-        expect(error.message, context(seed, i)).toContain("no static provider");
+        expect(error.message, context(seed, i)).toContain("no provider");
       }
 
       if (i % 20 === 0) {
-        let executions = 0;
-        const host = createHost();
-        await expectRejectCode(
-          host.boot(
-            toStaticPlugins(nodes, (node) => {
-              executions++;
-              return node.id;
-            }),
-          ),
+        await expectBootRejectedBeforeExecution(
+          nodes,
           "MISSING_DEPENDENCY",
+          context(seed, i),
         );
-        expect(executions, context(seed, i)).toBe(0);
-        expect(host.phase(), context(seed, i)).toBe("stopped");
       }
     }
   });

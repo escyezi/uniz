@@ -1,8 +1,7 @@
+import { testPlugin, testExtension } from "../fixtures.ts";
 import { describe, expect, test } from "bun:test";
 import {
   createHost,
-  defineDynamicPlugin,
-  defineStaticPlugin,
   type HostEvent,
   type HostShutdownOptions,
 } from "../../src/index.ts";
@@ -20,8 +19,8 @@ describe("layer1 host start failure rollback", () => {
       const log: string[] = [];
       const host = createHost({ onEvent: (e) => events.push(e) });
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("u1-passive", {
+        testPlugin("core", (boot) => {
+          boot.task("u1-passive", {
             execute: (ctx) => {
               ctx.onStop((sig) => {
                 expect(sig.aborted).toBe(false);
@@ -32,7 +31,7 @@ describe("layer1 host start failure rollback", () => {
               });
             },
           });
-          boot.run("u2-fail", {
+          boot.task("u2-fail", {
             execute: (ctx) => {
               ctx.onStart(() => {
                 log.push("start:u2:0");
@@ -49,7 +48,7 @@ describe("layer1 host start failure rollback", () => {
               });
             },
           });
-          boot.run("u3-unentered", {
+          boot.task("u3-unentered", {
             execute: (ctx) => {
               ctx.onStart(() => {
                 log.push("start:u3");
@@ -65,7 +64,7 @@ describe("layer1 host start failure rollback", () => {
         }),
       ]);
       host.mount(
-        defineDynamicPlugin("d1", (ctx) => {
+        testExtension("d1", (ctx) => {
           ctx.onDispose(() => {
             log.push("unmount:d1");
           });
@@ -92,12 +91,10 @@ describe("layer1 host start failure rollback", () => {
       ]);
 
       // All 3 cleanup stages carry reason="rollback".
-      const stopEvents = events.filter((e) => e.type === "static:stop:start");
-      const unmountEvents = events.filter(
-        (e) => e.type === "dynamic:unmount:start",
-      );
+      const stopEvents = events.filter((e) => e.type === "stop:unit:start");
+      const unmountEvents = events.filter((e) => e.type === "unmount:start");
       const disposeEvents = events.filter(
-        (e) => e.type === "static:dispose:start",
+        (e) => e.type === "dispose:unit:start",
       );
       expect(stopEvents.every((e) => e.reason === "rollback")).toBe(true);
       expect(unmountEvents.every((e) => e.reason === "rollback")).toBe(true);
@@ -105,9 +102,9 @@ describe("layer1 host start failure rollback", () => {
       expect(events.find((e) => e.type === "start:rollback:start")).toEqual({
         type: "start:rollback:start",
         primaryError: undefined,
-        staticStopUnitCount: 2,
-        dynamicCount: 1,
-        staticDisposeUnitCount: 3,
+        stopUnitCount: 2,
+        mountCount: 1,
+        disposeUnitCount: 3,
       });
       expect(events.at(-1)).toEqual({
         type: "start:end",
@@ -129,8 +126,8 @@ describe("layer1 host start failure rollback", () => {
       const rbGate = createDeferred();
 
       await dirtyHost.boot([
-        defineStaticPlugin("dirty", (boot) => {
-          boot.run("worker", {
+        testPlugin("dirty", (boot) => {
+          boot.task("worker", {
             execute: (ctx) => {
               ctx.onStart(async () => {
                 await Promise.resolve();
@@ -149,7 +146,7 @@ describe("layer1 host start failure rollback", () => {
         }),
       ]);
       dirtyHost.mount(
-        defineDynamicPlugin("dyn", (ctx) => {
+        testExtension("dyn", (ctx) => {
           ctx.onDispose(() => {
             throw dynErr;
           });
@@ -174,8 +171,8 @@ describe("layer1 host start failure rollback", () => {
       expect(rbErr.details?.operation).toBe("start()");
       expect(rbErr.details?.failures.map((f) => [f.stage, f.error])).toEqual([
         ["stop", stopErr],
-        ["dynamic", dynErr],
-        ["static", dispErr],
+        ["unmount", dynErr],
+        ["dispose", dispErr],
       ]);
       expect(dirtyEvents.at(-1)).toEqual({
         type: "start:end",

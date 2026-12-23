@@ -1,10 +1,10 @@
 import {
+  type PluginDefinition,
   type AnyServiceDefinition,
   type BootContext,
-  type BootRegisterContext,
+  type Registrar,
   type DisposeFailure,
   type DisposeScope,
-  type DynamicPluginDefinition,
   type Host,
   type HostPhase,
   type MountContext,
@@ -24,7 +24,7 @@ export const PHASE_RANK: Readonly<Record<HostPhase, number>> = Object.freeze({
   stopped: 6,
 });
 
-/** All 15 error codes specified by Layer 1. */
+/** All error codes specified by Layer 1. */
 export const ALL_ZERO_ERROR_CODES: readonly ZeroErrorCode[] = Object.freeze([
   "INVALID_ARGUMENT",
   "INVALID_SERVICE_VALUE",
@@ -32,9 +32,11 @@ export const ALL_ZERO_ERROR_CODES: readonly ZeroErrorCode[] = Object.freeze([
   "INVALID_PHASE",
   "REENTRANT_OPERATION",
   "CONTEXT_REVOKED",
+  "PLUGIN_REQUIRES_BOOT",
+  "PLUGIN_NOT_REMOVABLE",
   "DUPLICATE_PLUGIN",
   "DUPLICATE_SERVICE",
-  "DUPLICATE_RUN",
+  "DUPLICATE_TASK",
   "MISSING_DEPENDENCY",
   "DEPENDENCY_CYCLE",
   "SERVICE_NOT_FOUND",
@@ -183,7 +185,7 @@ export function snapshotsEqual<K, V>(
 /** Recorded dispose/stop hook descriptor tracked independently by the Reference Oracle. */
 export interface TrackedHook {
   readonly hookId: string;
-  readonly kind: "static" | "stop" | "dynamic";
+  readonly kind: "dispose" | "stop" | "unmount";
   readonly ownerId: string;
   readonly unitId?: string;
   readonly expectedRuns: number;
@@ -195,7 +197,7 @@ export type ExpectedErrorMatcher =
   | { readonly kind: "zeroCode"; readonly code: ZeroErrorCode };
 
 export interface OracleMountedPlugin {
-  readonly plugin: DynamicPluginDefinition;
+  readonly plugin: PluginDefinition;
   readonly id: string;
   readonly hookIds: readonly string[];
   readonly expectedDisposeErrors: readonly ExpectedErrorMatcher[];
@@ -203,7 +205,7 @@ export interface OracleMountedPlugin {
 }
 
 export type RevokedContextEntry =
-  | { readonly kind: "boot_register"; readonly ctx: BootRegisterContext }
+  | { readonly kind: "registrar"; readonly ctx: Registrar }
   | { readonly kind: "boot_unit"; readonly ctx: BootContext<unknown, unknown> }
   | { readonly kind: "mount"; readonly ctx: MountContext };
 
@@ -217,7 +219,7 @@ export interface OracleBinding {
 /** Independent static graph specification for differential verification via Kahn's algorithm. */
 export interface GraphUnitSpec {
   readonly unitId: string;
-  readonly kind: "provide" | "run";
+  readonly kind: "service" | "task";
   readonly pluginId: string;
   readonly service?: AnyServiceDefinition;
   readonly serviceId?: string;
@@ -239,7 +241,7 @@ export function verifyGraphWithKahn(
 ): KahnOutcome {
   const providerByRef = new Map<AnyServiceDefinition, GraphUnitSpec>();
   for (const unit of units) {
-    if (unit.kind === "provide" && unit.service !== undefined) {
+    if (unit.kind === "service" && unit.service !== undefined) {
       providerByRef.set(unit.service, unit);
     }
   }
@@ -330,9 +332,11 @@ export function createEmptyTelemetry(): RunTelemetry {
       INVALID_PHASE: 0,
       REENTRANT_OPERATION: 0,
       CONTEXT_REVOKED: 0,
+      PLUGIN_REQUIRES_BOOT: 0,
+      PLUGIN_NOT_REMOVABLE: 0,
       DUPLICATE_PLUGIN: 0,
       DUPLICATE_SERVICE: 0,
-      DUPLICATE_RUN: 0,
+      DUPLICATE_TASK: 0,
       MISSING_DEPENDENCY: 0,
       DEPENDENCY_CYCLE: 0,
       SERVICE_NOT_FOUND: 0,
@@ -342,7 +346,7 @@ export function createEmptyTelemetry(): RunTelemetry {
     },
     inCallbackProbes: {},
     revokedProbes: {
-      boot_register: 0,
+      registrar: 0,
       boot_unit: 0,
       mount: 0,
     },
@@ -358,7 +362,7 @@ export function bumpCounter(map: Record<string, number>, key: string): void {
 export class HostOracle {
   phase: HostPhase = "created";
   maxPhaseRank = 0;
-  readonly staticPluginIds = new Set<string>();
+  readonly residentIds = new Set<string>();
   readonly bindings = new Map<AnyServiceDefinition, OracleBinding>();
   readonly mounted: OracleMountedPlugin[] = [];
   readonly staticStartHookExpectedOrder: string[] = [];
@@ -375,14 +379,14 @@ export class HostOracle {
   readonly disposeTimeline: string[] = [];
   readonly trace: string[] = [];
 
-  /** Dependency edges between started static units for independent reverse-topo verification. */
+  /** Dependency edges between started boot units for independent reverse-topo verification. */
   readonly staticUnitDeps = new Map<string, Set<string>>();
   readonly staticUnitDependents = new Map<string, Set<string>>();
   readonly staticUnitStarted = new Set<string>();
   readonly staticUnitDisposedHooks = new Map<string, number>();
   readonly staticUnitTotalHooks = new Map<string, number>();
 
-  /** External ScopedMap attached via static registryService when booted with valid static plugins. */
+  /** External ScopedMap attached via static registryService when booted with valid resident plugins. */
   registryService: ServiceDefinition<ScopedMap<string, string>> | null = null;
   registryInstance: ScopedMap<string, string> | null = null;
 
@@ -412,7 +416,7 @@ export class HostOracle {
     this.hooksById.set(hook.hookId, hook);
     this.actualDisposeCounts.set(hook.hookId, 0);
     this.expectedDisposeCounts.set(hook.hookId, 0);
-    if (hook.kind === "static") {
+    if (hook.kind === "dispose") {
       this.staticHookStack.push(hook.hookId);
       if (hook.unitId) {
         this.staticUnitTotalHooks.set(
@@ -431,7 +435,7 @@ export class HostOracle {
     this.disposeTimeline.push(hookId);
 
     const meta = this.hooksById.get(hookId);
-    if (meta?.kind === "static" && meta.unitId) {
+    if (meta?.kind === "dispose" && meta.unitId) {
       const unitId = meta.unitId;
       // Independent reverse-topological check:
       // 1) No upstream service we depend on may have executed any dispose hook yet.
@@ -440,7 +444,7 @@ export class HostOracle {
         if (upDisposed > 0) {
           this.fail(
             "DISPOSE_EXACT_ONCE_AND_ORDER",
-            `Static unit "${unitId}" ran dispose hook "${hookId}" AFTER upstream "${upstreamId}" had already disposed (${upDisposed} hook(s)).`,
+            `Boot unit "${unitId}" ran dispose hook "${hookId}" AFTER upstream "${upstreamId}" had already disposed (${upDisposed} hook(s)).`,
           );
         }
       }
@@ -452,7 +456,7 @@ export class HostOracle {
         if (downDone < downTotal) {
           this.fail(
             "DISPOSE_EXACT_ONCE_AND_ORDER",
-            `Static unit "${unitId}" ran dispose hook "${hookId}" BEFORE downstream "${downstreamId}" finished disposing (${downDone}/${downTotal}).`,
+            `Boot unit "${unitId}" ran dispose hook "${hookId}" BEFORE downstream "${downstreamId}" finished disposing (${downDone}/${downTotal}).`,
           );
         }
       }
@@ -478,7 +482,7 @@ export class HostOracle {
 
   clearStoppedState(): void {
     this.phase = "stopped";
-    this.staticPluginIds.clear();
+    this.residentIds.clear();
     this.bindings.clear();
     this.mounted.length = 0;
     this.staticStartHookExpectedOrder.length = 0;
@@ -490,17 +494,17 @@ export class HostOracle {
     this.inFlightShutdownPromise = null;
   }
 
-  findMountedIndex(plugin: DynamicPluginDefinition): number {
+  findMountedIndex(plugin: PluginDefinition): number {
     return this.mounted.findIndex((entry) => entry.plugin === plugin);
   }
 
   hasActivePluginId(id: string): boolean {
-    if (this.staticPluginIds.has(id)) return true;
+    if (this.residentIds.has(id)) return true;
     return this.mounted.some((entry) => entry.id === id);
   }
 }
 
-/** Verifies all 8 universal black-box invariants at every quiescent boundary. */
+/** Verifies universal black-box invariants at every quiescent boundary. */
 export function assertAllInvariants(
   host: Host,
   oracle: HostOracle,
@@ -531,21 +535,27 @@ export function assertAllInvariants(
   }
 
   // 2. MOUNTED_EXACT_SNAPSHOT
-  const snap1 = host.mountedPlugins();
-  const snap2 = host.mountedPlugins();
+  const snap1 = host.inspect().plugins;
+  const snap2 = host.inspect().plugins;
   if (!Object.isFrozen(snap1)) {
-    oracle.fail("MOUNTED_EXACT_SNAPSHOT", "mountedPlugins() is not frozen");
+    oracle.fail("MOUNTED_EXACT_SNAPSHOT", "inspect().plugins is not frozen");
   }
   if (snap1 === snap2) {
     oracle.fail(
       "MOUNTED_EXACT_SNAPSHOT",
-      "mountedPlugins() did not return a fresh snapshot array",
+      "inspect().plugins did not return a fresh snapshot array",
     );
   }
-  const expectedMounted = oracle.mounted.map((m) => m.plugin);
+  const mounted = snap1.filter((p) => p.mounted);
+  const expectedMounted = oracle.mounted.map((m) => m.id);
   if (
-    snap1.length !== expectedMounted.length ||
-    snap1.some((p, i) => p !== expectedMounted[i])
+    mounted.length !== expectedMounted.length ||
+    mounted.some(
+      (p, i) =>
+        p.pluginId !== expectedMounted[i] ||
+        !p.removable ||
+        !Object.isFrozen(p),
+    )
   ) {
     oracle.fail(
       "MOUNTED_EXACT_SNAPSHOT",
@@ -556,7 +566,7 @@ export function assertAllInvariants(
   if (!isActive && snap1.length !== 0) {
     oracle.fail(
       "MOUNTED_EXACT_SNAPSHOT",
-      `Non-active quiescent phase "${actualPhase}" has non-empty mountedPlugins()`,
+      `Non-active quiescent phase "${actualPhase}" has non-empty inspect().plugins`,
     );
   }
 
@@ -613,9 +623,9 @@ export function assertAllInvariants(
     }
   }
 
-  // 8. ID_SPACE_CONSISTENCY (no duplicate ids among active static + mounted dynamic)
+  // 8. ID_SPACE_CONSISTENCY (no duplicate ids among resident and removable plugins)
   if (isActive) {
-    const activeIds = new Set<string>(oracle.staticPluginIds);
+    const activeIds = new Set<string>(oracle.residentIds);
     for (const entry of oracle.mounted) {
       if (activeIds.has(entry.id)) {
         oracle.fail(
@@ -638,25 +648,26 @@ export function assertAllInvariants(
       `inspect().phase "${inspectSnap.phase}" !== host.phase() "${actualPhase}"`,
     );
   }
-  const inspectDynIds = inspectSnap.dynamicPlugins.map((d) => d.pluginId);
-  const oracleDynIds = oracle.mounted.map((m) => m.id);
-  if (
-    inspectDynIds.length !== oracleDynIds.length ||
-    inspectDynIds.some((id, i) => id !== oracleDynIds[i])
-  ) {
-    oracle.fail(
-      "INSPECT_SNAPSHOT",
-      `inspect().dynamicPlugins mismatch: expected [${oracleDynIds.join(", ")}], got [${inspectDynIds.join(", ")}]`,
-    );
-  }
   if (isActive) {
+    const residentIds = [...oracle.residentIds];
     if (
-      inspectSnap.staticPlugins.length !== oracle.staticPluginIds.size ||
-      inspectSnap.staticPlugins.some((id) => !oracle.staticPluginIds.has(id))
+      inspectSnap.plugins.length !==
+        residentIds.length + oracle.mounted.length ||
+      residentIds.some((id, i) => {
+        const p = inspectSnap.plugins[i];
+        return (
+          !p ||
+          p.pluginId !== id ||
+          p.removable ||
+          p.mounted ||
+          p.disposeHookCount !== 0 ||
+          !Object.isFrozen(p)
+        );
+      })
     ) {
       oracle.fail(
         "INSPECT_SNAPSHOT",
-        "inspect().staticPlugins disagrees with Oracle staticPluginIds",
+        "Committed boot units disagree with the model",
       );
     }
     if (inspectSnap.services.length !== oracle.bindings.size) {
@@ -666,9 +677,8 @@ export function assertAllInvariants(
       );
     }
   } else if (
-    inspectSnap.staticPlugins.length !== 0 ||
-    inspectSnap.services.length !== 0 ||
-    inspectSnap.dynamicPlugins.length !== 0
+    inspectSnap.plugins.length !== 0 ||
+    inspectSnap.services.length !== 0
   ) {
     oracle.fail(
       "INSPECT_SNAPSHOT",
@@ -914,7 +924,7 @@ export function runHostMatrixProbe(
   oracle: HostOracle,
   telemetry: RunTelemetry,
   probeContext:
-    | "boot_register"
+    | "registrar"
     | "boot_unit"
     | "boot_rollback"
     | "mount"
@@ -928,9 +938,9 @@ export function runHostMatrixProbe(
     | "concurrent_boot_rollback"
     | "concurrent_start"
     | "concurrent_shutdown",
-  dummyDyn: DynamicPluginDefinition,
+  dummyDyn: PluginDefinition,
   probeSvc: ServiceDefinition<unknown>,
-  expectedMountedSnapshot?: readonly DynamicPluginDefinition[],
+  expectedMountedSnapshot?: readonly string[],
 ): void {
   bumpCounter(telemetry.inCallbackProbes, probeContext);
 
@@ -940,7 +950,7 @@ export function runHostMatrixProbe(
     probeContext === "mountAll_rollback" ||
     probeContext === "unmount_dispose";
   const isBooting =
-    probeContext === "boot_register" ||
+    probeContext === "registrar" ||
     probeContext === "boot_unit" ||
     probeContext === "boot_rollback" ||
     probeContext === "concurrent_boot" ||
@@ -975,22 +985,22 @@ export function runHostMatrixProbe(
     );
   }
 
-  // 2. mountedPlugins()
-  const mountedSnap = host.mountedPlugins();
-  if (!Object.isFrozen(mountedSnap)) {
+  // 2. inspect().plugins
+  const mountedSnap = probeInspect.plugins.filter((p) => p.mounted);
+  if (!Object.isFrozen(probeInspect.plugins)) {
     oracle.fail(
       "MOUNTED_EXACT_SNAPSHOT",
-      `In ${probeContext}: mountedPlugins() not frozen`,
+      `In ${probeContext}: inspect().plugins not frozen`,
     );
   }
   if (expectedMountedSnapshot !== undefined) {
     if (
       mountedSnap.length !== expectedMountedSnapshot.length ||
-      mountedSnap.some((p, i) => p !== expectedMountedSnapshot[i])
+      mountedSnap.some((p, i) => p.pluginId !== expectedMountedSnapshot[i])
     ) {
       oracle.fail(
         "MOUNTED_EXACT_SNAPSHOT",
-        `In ${probeContext}: mountedPlugins() snapshot mismatch (expected len ${expectedMountedSnapshot.length}, got ${mountedSnap.length})`,
+        `In ${probeContext}: inspect().plugins snapshot mismatch (expected len ${expectedMountedSnapshot.length}, got ${mountedSnap.length})`,
       );
     }
   }
@@ -1058,7 +1068,7 @@ export function runHostMatrixProbe(
   for (const [name, op] of [
     ["mount", () => host.mount(dummyDyn)],
     ["mountAll", () => host.mountAll([])],
-    ["unmount", () => host.unmount(dummyDyn)],
+    ["unmount", () => host.unmount(dummyDyn.id)],
   ] as const) {
     try {
       op();
@@ -1178,17 +1188,14 @@ export function probeRevokedContext(
 ): void {
   telemetry.revokedProbes[entry.kind] += 1;
 
-  if (entry.kind === "boot_register") {
+  if (entry.kind === "registrar") {
     for (const op of [
-      () => entry.ctx.provide(svc, { create: () => 1 }),
-      () => entry.ctx.run("revoked-run", { execute: () => {} }),
+      () => entry.ctx.service(svc, { create: () => 1 }),
+      () => entry.ctx.task("revoked-run", { execute: () => {} }),
     ]) {
       try {
         op();
-        oracle.fail(
-          "CONTEXT_REVOKED",
-          "Revoked BootRegisterContext allowed call",
-        );
+        oracle.fail("CONTEXT_REVOKED", "Revoked Registrar allowed call");
       } catch (err) {
         assertZeroError(err, "CONTEXT_REVOKED", oracle, telemetry, "revoked");
       }

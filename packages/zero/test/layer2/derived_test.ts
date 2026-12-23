@@ -1,3 +1,4 @@
+import { testPlugin } from "../fixtures.ts";
 import { describe, expect, test } from "bun:test";
 import {
   type AutoKeyedRegistry,
@@ -6,7 +7,6 @@ import {
   createScopedList,
   createScopedMap,
   defineKeyedRegistry,
-  defineStaticPlugin,
   type DerivedValue,
   type ScopedList,
   type ScopedListView,
@@ -816,7 +816,7 @@ describe("layer2/derived compile-time type contracts", () => {
     });
     const host = createHost();
     await host.boot([
-      defineStaticPlugin("derived:core", (boot) => {
+      testPlugin("derived:core", (boot) => {
         autoReg.attach(boot);
       }),
     ]);

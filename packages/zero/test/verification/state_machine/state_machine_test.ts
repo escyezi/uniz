@@ -46,7 +46,7 @@ const PROFILES: readonly StateMachineProfile[] = [
 ];
 
 describe("layer1 black-box state machine model verification", () => {
-  test("verifies all 8 invariants across randomized multi-profile action sequences", async () => {
+  test("verifies model invariants across randomized multi-profile action sequences", async () => {
     const singleSeed = process.env.ZERO_SM_SEED
       ? Number.parseInt(process.env.ZERO_SM_SEED, 10)
       : undefined;
@@ -71,7 +71,7 @@ describe("layer1 black-box state machine model verification", () => {
 
     if (singleSeed === undefined) {
       // Self-audit: ensure the randomized campaign genuinely covered every phase,
-      // every action category, and all 13 ZeroErrorCode variants!
+      // every action category, and all ZeroErrorCode variants.
       expect(telemetry.runs).toBe(totalRuns);
       expect(telemetry.steps).toBeGreaterThan(totalRuns * 8);
       expect(telemetry.invariantChecks).toBeGreaterThan(totalRuns * 8);
@@ -100,7 +100,7 @@ describe("layer1 black-box state machine model verification", () => {
         expect(telemetry.errorCodesObserved[code]).toBeGreaterThan(0);
       }
 
-      for (const kind of ["boot_register", "boot_unit", "mount"] as const) {
+      for (const kind of ["registrar", "boot_unit", "mount"] as const) {
         expect(telemetry.revokedProbes[kind]).toBeGreaterThan(0);
       }
     }

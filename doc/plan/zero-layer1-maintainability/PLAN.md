@@ -21,8 +21,8 @@
 | [host.ts](../../../packages/zero/src/layer1/host.ts) | 选择启动结果、协调并发停机、安排清理及最终事件 | 让成功、失败回滚、停机抢占三条路径直接可读 |
 | [phase.ts](../../../packages/zero/src/layer1/phase.ts) | 阶段转换、操作合法性、观察者与同步重入守卫 | 保留阶段的唯一写入口，逐步移除启动和停机间的回调转交 |
 | `start_cancellation.ts`（拟新增） | 一次启动的信号桥接、解绑与取消错误归因 | 收拢当前分散在 Host 和校验模块中的取消逻辑 |
-| [static_runtime.ts](../../../packages/zero/src/layer1/static_runtime.ts) | 执行静态单元、记录已进入单元、逆序停机与释放 | 只维护执行和资源管理所需的状态 |
-| [dynamic_runtime.ts](../../../packages/zero/src/layer1/dynamic_runtime.ts) | 同步挂卸、批次回滚、动态资源释放 | 保持同步语义，单独评估内部防重入守卫 |
+| [static_runtime.ts](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/src/layer1/static_runtime.ts) | 执行静态单元、记录已进入单元、逆序停机与释放 | 只维护执行和资源管理所需的状态 |
+| [dynamic_runtime.ts](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/src/layer1/dynamic_runtime.ts) | 同步挂卸、批次回滚、动态资源释放 | 保持同步语义，单独评估内部防重入守卫 |
 
 ## 3. 实施顺序
 

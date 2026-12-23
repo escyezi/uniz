@@ -1,16 +1,14 @@
+import { testPlugin, testExtension } from "../../fixtures.ts";
 import {
   type AnyServiceDefinition,
   type BootContext,
-  type BootRegisterContext,
+  type Registrar,
   createHost,
-  defineDynamicPlugin,
   defineService,
-  defineStaticPlugin,
-  type DynamicPluginDefinition,
   type Host,
   type MountContext,
+  type PluginDefinition,
   type ServiceDefinition,
-  type StaticPluginDefinition,
   type ZeroErrorCode,
 } from "../../../src/index.ts";
 import {
@@ -212,7 +210,7 @@ function buildDynamicPluginSpec(
   oracle: HostOracle,
   telemetry: RunTelemetry,
   pool: ServicePool,
-  dummyDyn: DynamicPluginDefinition,
+  dummyDyn: PluginDefinition,
   options: {
     readonly failMode:
       | "none"
@@ -229,12 +227,12 @@ function buildDynamicPluginSpec(
     readonly probeInMount?: boolean;
     readonly probeInDispose?: boolean;
     readonly isBatchRollback?: boolean;
-    readonly expectedMountedDuringMount?: () => readonly DynamicPluginDefinition[];
-    readonly expectedMountedDuringDispose?: () => readonly DynamicPluginDefinition[];
+    readonly expectedMountedDuringMount?: () => readonly string[];
+    readonly expectedMountedDuringDispose?: () => readonly string[];
   },
   nextId: () => number,
 ): {
-  readonly plugin: DynamicPluginDefinition;
+  readonly plugin: PluginDefinition;
   readonly id: string;
   readonly mutableRef: boolean;
   readonly hookPlans: readonly DynamicHookPlan[];
@@ -300,7 +298,7 @@ function buildDynamicPluginSpec(
           oracle.phase === "shutting_down"
             ? oracle.mounted
                 .slice(0, oracle.findMountedIndex(plugin))
-                .map((m) => m.plugin)
+                .map((m) => m.id)
             : options.expectedMountedDuringDispose?.();
         runHostMatrixProbe(
           host,
@@ -327,7 +325,7 @@ function buildDynamicPluginSpec(
         return makeThenableReturn(rng, telemetry, () => {
           oracle.fail(
             "ERROR_AGGREGATION_CONTRACT",
-            `Custom thenable.then() was invoked during dynamic onDispose ${hookId}`,
+            `Custom thenable.then() was invoked during extension onDispose ${hookId}`,
           );
         }) as unknown as void;
       }
@@ -461,7 +459,7 @@ function buildDynamicPluginSpec(
     for (const plan of hookPlans) {
       oracle.registerHook({
         hookId: plan.hookId,
-        kind: "dynamic",
+        kind: "unmount",
         ownerId: id,
         expectedRuns: plan.duplicateCount,
       });
@@ -502,7 +500,7 @@ function buildDynamicPluginSpec(
       return makeThenableReturn(rng, telemetry, () => {
         oracle.fail(
           "ERROR_AGGREGATION_CONTRACT",
-          `Custom thenable.then() was invoked on dynamic mount() return for "${id}"`,
+          `Custom thenable.then() was invoked on extension mount() return for "${id}"`,
         );
       }) as unknown as void;
     }
@@ -510,21 +508,20 @@ function buildDynamicPluginSpec(
 
   // Occasionally build an unfrozen mutable hand-crafted plugin descriptor with one-shot getter.
   const useMutable = Boolean(options.allowMutableDescriptor) && rng.bool(0.18);
-  let plugin: DynamicPluginDefinition;
+  let plugin: PluginDefinition;
   if (useMutable) {
     bumpCounter(telemetry.adversarialFeatures, "mutable_dynamic_descriptor");
-    let mountReads = 0;
+    let registerReads = 0;
     const obj: Record<string, unknown> = {
       id,
-      kind: "dynamic",
-      get mount() {
-        mountReads += 1;
-        return mountReads === 1 ? mountFn : null;
+      get register() {
+        registerReads += 1;
+        return registerReads === 1 ? testExtension(id, mountFn).register : null;
       },
     };
-    plugin = obj as unknown as DynamicPluginDefinition;
+    plugin = obj as unknown as PluginDefinition;
   } else {
-    plugin = defineDynamicPlugin(id, mountFn);
+    plugin = testExtension(id, mountFn);
   }
 
   return {
@@ -549,7 +546,7 @@ export async function runStateMachineEpisode(
   const rng = createRng(seed);
   const oracle = new HostOracle(seed);
   const pool = createServicePool(seed);
-  const dummyDyn = defineDynamicPlugin(`dummy_${seed}`, () => {});
+  const dummyDyn = testExtension(`dummy_${seed}`, () => {});
   const attachObserver = rng.bool(0.5);
   const chaoticObserver = attachObserver && rng.bool(0.4);
   let lastObservedEventRank = 0;
@@ -589,7 +586,7 @@ export async function runStateMachineEpisode(
                 () => host.tryUse(pool.publicServices[0]!),
                 () => host.mount(dummyDyn),
                 () => host.mountAll([dummyDyn]),
-                () => host.unmount(dummyDyn),
+                () => host.unmount("probe"),
               ]) {
                 try {
                   op();
@@ -612,7 +609,7 @@ export async function runStateMachineEpisode(
                 ["start()", () => host.start()],
                 ["shutdown()", () => host.shutdown()],
               ] as const) {
-                const asyncP = callAsyncNeverSyncThrow(
+                const asyncP = callAsyncNeverSyncThrow<unknown>(
                   asyncOp,
                   `onEvent:${event.type}:${label}`,
                   oracle,
@@ -750,17 +747,34 @@ export async function runStateMachineEpisode(
 
     // Choose sub-case
     const subRoll = rng.int(0, 9);
+    if (subRoll === 9) {
+      try {
+        host.mount(
+          testPlugin("needsBoot", (r) => r.task("init", { execute() {} })),
+        );
+        oracle.fail("MOUNT_ATOMICITY", "task entered at runtime");
+      } catch (error) {
+        assertZeroError(
+          error,
+          "PLUGIN_REQUIRES_BOOT",
+          oracle,
+          telemetry,
+          "reject boot units",
+        );
+      }
+      return;
+    }
     if (subRoll === 0) {
       // Invalid argument
       const bad = rng.pick<unknown>([
         null,
         undefined,
-        defineStaticPlugin("not-dyn", () => {}),
-        defineDynamicPlugin(" bad ", () => {}),
-        defineDynamicPlugin("", () => {}),
+        testPlugin("not-dyn", () => {}),
+        testExtension(" bad ", () => {}),
+        testExtension("", () => {}),
       ]);
       try {
-        host.mount(bad as DynamicPluginDefinition);
+        host.mount(bad as PluginDefinition);
         oracle.fail("MOUNT_ATOMICITY", "mount(invalid) did not throw");
       } catch (err) {
         assertZeroError(
@@ -797,15 +811,15 @@ export async function runStateMachineEpisode(
 
     if (
       subRoll === 2 &&
-      (oracle.mounted.length > 0 || oracle.staticPluginIds.size > 0)
+      (oracle.mounted.length > 0 || oracle.residentIds.size > 0)
     ) {
-      // Duplicate plugin id (either active dynamic id or static plugin id)
+      // Duplicate plugin id (either active dynamic id or plugin id)
       const activeIds = [
-        ...oracle.staticPluginIds,
+        ...oracle.residentIds,
         ...oracle.mounted.map((m) => m.id),
       ];
       const dupId = rng.pick(activeIds);
-      const dupPlugin = defineDynamicPlugin(dupId, () => {
+      const dupPlugin = testExtension(dupId, () => {
         oracle.fail(
           "ID_SPACE_CONSISTENCY",
           `Duplicate-id plugin "${dupId}" mount() executed`,
@@ -830,12 +844,15 @@ export async function runStateMachineEpisode(
     const id = `dyn_${rng.int(0, 7)}`;
     if (oracle.hasActivePluginId(id)) {
       // Test collision on already-active id
-      const p = defineDynamicPlugin(id, () => {
-        oracle.fail("ID_SPACE_CONSISTENCY", "Colliding dynamic mount executed");
+      const p = testExtension(id, () => {
+        oracle.fail(
+          "ID_SPACE_CONSISTENCY",
+          "Colliding extension mount executed",
+        );
       });
       try {
         host.mount(p);
-        oracle.fail("ID_SPACE_CONSISTENCY", "Colliding dynamic mount ok");
+        oracle.fail("ID_SPACE_CONSISTENCY", "Colliding extension mount ok");
       } catch (err) {
         assertZeroError(err, "DUPLICATE_PLUGIN", oracle, telemetry, "mount");
       }
@@ -868,7 +885,7 @@ export async function runStateMachineEpisode(
       profile === "adversarial_heavy" ? rng.bool(0.55) : rng.bool(0.25);
 
     const beforeReg = oracle.registryInstance?.snapshot();
-    const expectedMountedNow = oracle.mounted.map((m) => m.plugin);
+    const expectedMountedNow = oracle.mounted.map((m) => m.id);
     const spec = buildDynamicPluginSpec(
       rng,
       id,
@@ -888,7 +905,7 @@ export async function runStateMachineEpisode(
         expectedMountedDuringDispose: () =>
           failMode !== "none"
             ? expectedMountedNow
-            : oracle.mounted.map((m) => m.plugin),
+            : oracle.mounted.map((m) => m.id),
       },
       nextId,
     );
@@ -907,7 +924,7 @@ export async function runStateMachineEpisode(
       if (spec.mutableRef && rng.bool(0.6)) {
         const rec = spec.plugin as unknown as Record<string, unknown>;
         rec.id = rng.bool(0.5) ? "" : `mutated_${nextId()}`;
-        rec.kind = rng.bool(0.5) ? "corrupted" : "dynamic";
+        Object.defineProperty(rec, "register", { value: null });
       }
       await flushPendingProbes();
       return;
@@ -1030,7 +1047,7 @@ export async function runStateMachineEpisode(
       // Non-array or empty array
       if (rng.bool(0.5)) {
         try {
-          host.mountAll("bad" as unknown as readonly DynamicPluginDefinition[]);
+          host.mountAll("bad" as unknown as readonly PluginDefinition[]);
           oracle.fail("MOUNT_ATOMICITY", "mountAll(non-array) did not throw");
         } catch (err) {
           assertZeroError(
@@ -1051,12 +1068,12 @@ export async function runStateMachineEpisode(
       // Preflight duplicate inside batch (same ref OR same id) -> zero side effects!
       const freshId = `batch_dup_${nextId()}`;
       let ranFirst = false;
-      const first = defineDynamicPlugin(freshId, () => {
+      const first = testExtension(freshId, () => {
         ranFirst = true;
       });
       const second = rng.bool(0.5)
         ? first
-        : defineDynamicPlugin(freshId, () => {
+        : testExtension(freshId, () => {
             ranFirst = true;
           });
       try {
@@ -1088,12 +1105,11 @@ export async function runStateMachineEpisode(
       profile === "adversarial_heavy" ? rng.bool(0.55) : rng.bool(0.25);
 
     const beforeReg = oracle.registryInstance?.snapshot();
-    const baseMounted = oracle.mounted.map((m) => m.plugin);
+    const baseMounted = oracle.mounted.map((m) => m.id);
     const specs: ReturnType<typeof buildDynamicPluginSpec>[] = [];
     const batchIds = new Set<string>();
 
-    // Track dynamic mounted visibility during batch execution & rollback
-    let liveBatchMountedCount = 0;
+    // Track extension mounted visibility during batch execution & rollback
 
     for (let i = 0; i < batchSize; i++) {
       let id = `b_${nextId()}`;
@@ -1121,7 +1137,6 @@ export async function runStateMachineEpisode(
             "use_invalid",
           ]);
 
-      const idxInBatch = i;
       const spec = buildDynamicPluginSpec(
         rng,
         id,
@@ -1137,22 +1152,9 @@ export async function runStateMachineEpisode(
           probeInMount: rng.bool(0.35),
           probeInDispose: isFail || (shouldFailMidBatch && rng.bool(0.5)),
           isBatchRollback: shouldFailMidBatch,
-          expectedMountedDuringMount: () => [
-            ...baseMounted,
-            ...specs.slice(0, idxInBatch).map((s) => s.plugin),
-          ],
-          expectedMountedDuringDispose: () => {
-            if (!shouldFailMidBatch) {
-              return oracle.mounted.map((m) => m.plugin);
-            }
-            // During rollback of failing plugin idx == failIdx, earlier 0..failIdx-1 are still mounted;
-            // during rollback of earlier plugin idx < failIdx, detach() removes it first so 0..idx-1 remain!
-            const count = isFail ? liveBatchMountedCount : idxInBatch;
-            return [
-              ...baseMounted,
-              ...specs.slice(0, count).map((s) => s.plugin),
-            ];
-          },
+          expectedMountedDuringMount: () => baseMounted,
+          expectedMountedDuringDispose: () =>
+            shouldFailMidBatch ? baseMounted : oracle.mounted.map((m) => m.id),
         },
         nextId,
       );
@@ -1178,7 +1180,6 @@ export async function runStateMachineEpisode(
       return;
     }
 
-    liveBatchMountedCount = failIdx;
     const timelineBefore = oracle.disposeTimeline.length;
     try {
       host.mountAll(wrappedArray);
@@ -1243,7 +1244,7 @@ export async function runStateMachineEpisode(
 
     if (!isActiveQuiescentPhase(oracle.phase)) {
       try {
-        host.unmount(dummyDyn);
+        host.unmount("probe");
         oracle.fail(
           "PHASE_MONOTONIC",
           `unmount() succeeded in phase "${oracle.phase}"`,
@@ -1262,9 +1263,8 @@ export async function runStateMachineEpisode(
 
     const roll = rng.int(0, 5);
     if (roll === 0) {
-      // Invalid plugin passed to unmount (not mounted)
       try {
-        host.unmount(null as unknown as DynamicPluginDefinition);
+        host.unmount(null as never);
         oracle.fail("MOUNT_ATOMICITY", "unmount(null) did not throw");
       } catch (err) {
         assertZeroError(
@@ -1278,13 +1278,34 @@ export async function runStateMachineEpisode(
       return;
     }
 
+    if (roll === 2 && oracle.residentIds.size > 0) {
+      const id = rng.pick([...oracle.residentIds]);
+      try {
+        host.unmount(id);
+        oracle.fail("MOUNT_ATOMICITY", "Resident plugin was removable");
+      } catch (err) {
+        const error = assertZeroError(
+          err,
+          "PLUGIN_NOT_REMOVABLE",
+          oracle,
+          telemetry,
+          "resident plugin",
+        );
+        if (
+          error.details?.pluginId !== id ||
+          error.details.operation !== "unmount"
+        ) {
+          oracle.fail(
+            "ERROR_AGGREGATION_CONTRACT",
+            "Incorrect resident plugin attribution",
+          );
+        }
+      }
+      return;
+    }
+
     if (roll === 1 || oracle.mounted.length === 0) {
-      // Unmount an unmounted plugin (including same-id different-ref if mounted exists)
-      const target =
-        oracle.mounted.length > 0 && rng.bool(0.6)
-          ? defineDynamicPlugin(rng.pick(oracle.mounted).id, () => {})
-          : defineDynamicPlugin(`unmounted_${nextId()}`, () => {});
-      const res = host.unmount(target);
+      const res = host.unmount(`unmounted_${nextId()}`);
       if (res !== false) {
         oracle.fail(
           "MOUNT_ATOMICITY",
@@ -1311,9 +1332,8 @@ export async function runStateMachineEpisode(
     }
     oracle.markHooksExpectedDisposed(entry.hookIds);
 
-    let threw = false;
     try {
-      const removed = host.unmount(entry.plugin);
+      const removed = host.unmount(entry.id);
       if (removed !== true) {
         oracle.fail(
           "MOUNT_ATOMICITY",
@@ -1327,7 +1347,6 @@ export async function runStateMachineEpisode(
         );
       }
     } catch (err) {
-      threw = true;
       if (oracle.fatalErrors.length > 0) {
         throw oracle.fatalErrors[0]!;
       }
@@ -1357,44 +1376,8 @@ export async function runStateMachineEpisode(
       );
     }
 
-    // Immediately verify second unmount returns false (or INVALID_ARGUMENT if mutable ref was corrupted!)
-    if (!entry.mutableRef) {
-      const second = host.unmount(entry.plugin);
-      if (second !== false) {
-        oracle.fail(
-          "MOUNT_ATOMICITY",
-          `Second unmount("${entry.id}") returned ${String(second)}`,
-        );
-      }
-    } else {
-      const rec = entry.plugin as unknown as Record<string, unknown>;
-      const isCorrupted =
-        rec.kind !== "dynamic" ||
-        typeof rec.id !== "string" ||
-        rec.id.trim() !== rec.id ||
-        rec.id.length === 0;
-      if (isCorrupted) {
-        try {
-          host.unmount(entry.plugin);
-          oracle.fail(
-            "MOUNT_ATOMICITY",
-            "Second unmount of corrupted unmounted mutable plugin did not throw INVALID_ARGUMENT",
-          );
-        } catch (err) {
-          assertZeroError(
-            err,
-            "INVALID_ARGUMENT",
-            oracle,
-            telemetry,
-            "unmount(corrupted-after-detach)",
-          );
-        }
-      }
-      if (threw) {
-        // Already detached even on DISPOSE_FAILED; checked by assertAllInvariants.
-      }
-    }
-
+    if (host.unmount(entry.id))
+      oracle.fail("MOUNT_ATOMICITY", "Repeated unmount removed an entry");
     await flushPendingProbes();
   };
 
@@ -1723,7 +1706,7 @@ export async function runStateMachineEpisode(
     }
 
     const expectedSyncMountedDuringShutdown = fromRunning
-      ? oracle.mounted.map((m) => m.plugin)
+      ? oracle.mounted.map((m) => m.id)
       : [];
     const timelineBefore = oracle.disposeTimeline.length;
     oracle.phase = "shutting_down";
@@ -1918,7 +1901,7 @@ async function executeBootPreflightFail(
   rng: Rng,
   telemetry: RunTelemetry,
   pool: ServicePool,
-  dummyDyn: DynamicPluginDefinition,
+  dummyDyn: PluginDefinition,
   nextId: () => number,
 ): Promise<void> {
   let factoryRan = false;
@@ -1939,24 +1922,24 @@ async function executeBootPreflightFail(
       plugins = [
         rng.pick([
           null,
-          defineDynamicPlugin("dyn-in-boot", () => {}),
-          defineStaticPlugin(" bad ", () => {}),
-          defineStaticPlugin("", () => {}),
-          defineStaticPlugin("bad-fn", null as unknown as () => void),
+          testPlugin("empty", () => {}),
+          testPlugin(" bad ", () => {}),
+          testPlugin("", () => {}),
+          testPlugin("bad-fn", null as unknown as () => void),
         ]),
       ];
       expectedCode = "INVALID_ARGUMENT";
       break;
     case 2: {
-      const p = defineStaticPlugin("dup-ref", () => {});
+      const p = testPlugin("dup-ref", () => {});
       plugins = [p, p];
       expectedCode = "DUPLICATE_PLUGIN";
       break;
     }
     case 3:
       plugins = [
-        defineStaticPlugin("dup-id", () => {}),
-        defineStaticPlugin("dup-id", () => {}),
+        testPlugin("dup-id", () => {}),
+        testPlugin("dup-id", () => {}),
       ];
       expectedCode = "DUPLICATE_PLUGIN";
       break;
@@ -1964,13 +1947,13 @@ async function executeBootPreflightFail(
       const svc = pool.publicServices[0]!;
       const sameId = pool.forgedSameIdServices[0]!;
       plugins = [
-        defineStaticPlugin("p1", (boot) => {
-          oracle.revokedContexts.push({ kind: "boot_register", ctx: boot });
-          boot.provide(svc, { create: () => (markFactory(), 1) });
+        testPlugin("p1", (boot) => {
+          oracle.revokedContexts.push({ kind: "registrar", ctx: boot });
+          boot.service(svc, { create: () => (markFactory(), 1) });
         }),
-        defineStaticPlugin("p2", (boot) => {
-          oracle.revokedContexts.push({ kind: "boot_register", ctx: boot });
-          boot.provide(rng.bool(0.5) ? svc : sameId, {
+        testPlugin("p2", (boot) => {
+          oracle.revokedContexts.push({ kind: "registrar", ctx: boot });
+          boot.service(rng.bool(0.5) ? svc : sameId, {
             create: () => (markFactory(), 2),
           });
         }),
@@ -1987,7 +1970,7 @@ async function executeBootPreflightFail(
       const graphSpecs: GraphUnitSpec[] = [
         {
           unitId: "u0",
-          kind: "provide",
+          kind: "service",
           pluginId: "p1",
           service: s0,
           serviceId: s0.id,
@@ -1996,7 +1979,7 @@ async function executeBootPreflightFail(
         },
         {
           unitId: "u1",
-          kind: "run",
+          kind: "task",
           pluginId: "p1",
           reqDeps: [missingDep],
           optDeps: [],
@@ -2007,10 +1990,10 @@ async function executeBootPreflightFail(
         oracle.fail("PLANNER", "Kahn oracle disagreed on MISSING_DEPENDENCY");
       }
       plugins = [
-        defineStaticPlugin("p1", (boot) => {
-          oracle.revokedContexts.push({ kind: "boot_register", ctx: boot });
-          boot.provide(s0, { create: () => (markFactory(), 1) });
-          boot.run("missing-dep-run", {
+        testPlugin("p1", (boot) => {
+          oracle.revokedContexts.push({ kind: "registrar", ctx: boot });
+          boot.service(s0, { create: () => (markFactory(), 1) });
+          boot.task("missing-dep-run", {
             deps: { m: missingDep },
             execute: markFactory,
           });
@@ -2020,7 +2003,7 @@ async function executeBootPreflightFail(
       break;
     }
     case 6: {
-      // Cycle (self or 2-3 node cycle via deps/optDeps, optionally with non-cycle run prefix)
+      // Cycle (self or 2-3 node cycle via deps/optDeps, optionally with non-cycle task prefix)
       const s0 = pool.publicServices[0]!;
       const s1 = pool.publicServices[1]!;
       const s2 = pool.publicServices[2]!;
@@ -2030,7 +2013,7 @@ async function executeBootPreflightFail(
         graphSpecs = [
           {
             unitId: "u0",
-            kind: "provide",
+            kind: "service",
             pluginId: "cyc",
             service: s0,
             serviceId: s0.id,
@@ -2039,8 +2022,8 @@ async function executeBootPreflightFail(
           },
         ];
         plugins = [
-          defineStaticPlugin("cyc", (boot) => {
-            boot.provide(s0, {
+          testPlugin("cyc", (boot) => {
+            boot.service(s0, {
               deps: { self: s0 },
               create: () => (markFactory(), 1),
             });
@@ -2050,7 +2033,7 @@ async function executeBootPreflightFail(
         graphSpecs = [
           {
             unitId: "u0",
-            kind: "provide",
+            kind: "service",
             pluginId: "cyc",
             service: s0,
             serviceId: s0.id,
@@ -2059,8 +2042,8 @@ async function executeBootPreflightFail(
           },
         ];
         plugins = [
-          defineStaticPlugin("cyc", (boot) => {
-            boot.provide(s0, {
+          testPlugin("cyc", (boot) => {
+            boot.service(s0, {
               optDeps: { self: s0 },
               create: () => (markFactory(), 1),
             });
@@ -2070,14 +2053,14 @@ async function executeBootPreflightFail(
         graphSpecs = [
           {
             unitId: "run0",
-            kind: "run",
+            kind: "task",
             pluginId: "cyc",
             reqDeps: [s0],
             optDeps: [],
           },
           {
             unitId: "u0",
-            kind: "provide",
+            kind: "service",
             pluginId: "cyc",
             service: s0,
             serviceId: s0.id,
@@ -2086,7 +2069,7 @@ async function executeBootPreflightFail(
           },
           {
             unitId: "u1",
-            kind: "provide",
+            kind: "service",
             pluginId: "cyc",
             service: s1,
             serviceId: s1.id,
@@ -2095,7 +2078,7 @@ async function executeBootPreflightFail(
           },
           {
             unitId: "u2",
-            kind: "provide",
+            kind: "service",
             pluginId: "cyc",
             service: s2,
             serviceId: s2.id,
@@ -2104,20 +2087,20 @@ async function executeBootPreflightFail(
           },
         ];
         plugins = [
-          defineStaticPlugin("cyc", (boot) => {
-            boot.run("cycle-entry", {
+          testPlugin("cyc", (boot) => {
+            boot.task("cycle-entry", {
               deps: { entry: s0 },
               execute: markFactory,
             });
-            boot.provide(s0, {
+            boot.service(s0, {
               deps: { b: s1 },
               create: () => (markFactory(), 1),
             });
-            boot.provide(s1, {
+            boot.service(s1, {
               optDeps: { c: s2 },
               create: () => (markFactory(), 2),
             });
-            boot.provide(s2, {
+            boot.service(s2, {
               deps: { a: s0 },
               create: () => (markFactory(), 3),
             });
@@ -2134,22 +2117,20 @@ async function executeBootPreflightFail(
     case 7: {
       // Async / thenable register()
       plugins = [
-        defineStaticPlugin(`async-reg-${nextId()}`, ((
-          boot: BootRegisterContext,
-        ) => {
-          oracle.revokedContexts.push({ kind: "boot_register", ctx: boot });
+        testPlugin(`async-reg-${nextId()}`, ((boot: Registrar) => {
+          oracle.revokedContexts.push({ kind: "registrar", ctx: boot });
           if (rng.bool(0.5)) {
             runHostMatrixProbe(
               host,
               oracle,
               telemetry,
-              "boot_register",
+              "registrar",
               dummyDyn,
               pool.publicServices[0]!,
               [],
             );
           }
-          boot.provide(pool.publicServices[0]!, {
+          boot.service(pool.publicServices[0]!, {
             create: () => (markFactory(), 1),
           });
           return makeThenableReturn(rng, telemetry, () => {
@@ -2158,31 +2139,31 @@ async function executeBootPreflightFail(
               "Custom thenable.then() invoked on register() return",
             );
           });
-        }) as unknown as (boot: BootRegisterContext) => void),
+        }) as unknown as (boot: Registrar) => void),
       ];
       expectedCode = "ASYNC_NOT_SUPPORTED";
       break;
     }
     case 8: {
-      // Invalid provide/run spec inside register
+      // Invalid service/task spec inside register
       plugins = [
-        defineStaticPlugin("bad-spec", (boot) => {
-          oracle.revokedContexts.push({ kind: "boot_register", ctx: boot });
+        testPlugin("bad-spec", (boot) => {
+          oracle.revokedContexts.push({ kind: "registrar", ctx: boot });
           const badSpecKind = rng.int(0, 3);
           if (badSpecKind === 0) {
-            boot.provide(pool.publicServices[0]!, {
+            boot.service(pool.publicServices[0]!, {
               deps: null as never,
               create: () => (markFactory(), 1),
             });
           } else if (badSpecKind === 1) {
-            boot.provide(pool.publicServices[0]!, {
+            boot.service(pool.publicServices[0]!, {
               optDeps: new Map() as never,
               create: () => (markFactory(), 1),
             });
           } else if (badSpecKind === 2) {
-            boot.run("bad-spec-run", {} as never);
+            boot.task("bad-spec-run", {} as never);
           } else {
-            boot.provide(defineService("  bad "), {
+            boot.service(defineService("  bad "), {
               create: () => (markFactory(), 1),
             });
           }
@@ -2192,15 +2173,15 @@ async function executeBootPreflightFail(
       break;
     }
     case 9: {
-      // Duplicate run name within the same static plugin
+      // Duplicate task name within the same plugin
       plugins = [
-        defineStaticPlugin("dup-run-plugin", (boot) => {
-          oracle.revokedContexts.push({ kind: "boot_register", ctx: boot });
-          boot.run("same-task", { execute: markFactory });
-          boot.run("same-task", { execute: markFactory });
+        testPlugin("dup-run-plugin", (boot) => {
+          oracle.revokedContexts.push({ kind: "registrar", ctx: boot });
+          boot.task("same-task", { execute: markFactory });
+          boot.task("same-task", { execute: markFactory });
         }),
       ];
-      expectedCode = "DUPLICATE_RUN";
+      expectedCode = "DUPLICATE_TASK";
       break;
     }
     default: {
@@ -2209,9 +2190,9 @@ async function executeBootPreflightFail(
       const p = callAsyncNeverSyncThrow(
         () =>
           host.boot([
-            defineStaticPlugin("reg-throws", (boot) => {
-              oracle.revokedContexts.push({ kind: "boot_register", ctx: boot });
-              boot.provide(pool.publicServices[0]!, {
+            testPlugin("reg-throws", (boot) => {
+              oracle.revokedContexts.push({ kind: "registrar", ctx: boot });
+              boot.service(pool.publicServices[0]!, {
                 create: () => (markFactory(), 1),
               });
               throw customErr;
@@ -2243,7 +2224,7 @@ async function executeBootPreflightFail(
   }
 
   const bootP = callAsyncNeverSyncThrow(
-    () => host.boot(plugins as readonly StaticPluginDefinition[]),
+    () => host.boot(plugins as readonly PluginDefinition[]),
     `boot(preflight:${expectedCode})`,
     oracle,
   );
@@ -2271,18 +2252,18 @@ async function executeBootPreflightFail(
   oracle.clearStoppedState();
 }
 
-/** Generates a random acyclic static plugin graph and boots it (either clean or with mid-boot failure + rollback). */
+/** Generates a random acyclic plugin graph and boots it (either clean or with mid-boot failure + rollback). */
 async function executeBootGraph(
   host: Host,
   oracle: HostOracle,
   rng: Rng,
   telemetry: RunTelemetry,
   pool: ServicePool,
-  dummyDyn: DynamicPluginDefinition,
+  dummyDyn: PluginDefinition,
   injectExecFailure: boolean,
   nextId: () => number,
 ): Promise<void> {
-  // Occasionally boot empty static plugin list (when not injecting execution failure).
+  // Occasionally boot empty plugin list (when not injecting execution failure).
   if (!injectExecFailure && rng.bool(0.12)) {
     const p = callAsyncNeverSyncThrow(() => host.boot([]), "boot([])", oracle);
     await p;
@@ -2302,16 +2283,10 @@ async function executeBootGraph(
   const runCount = rng.int(1, 3);
   const pluginCount = rng.int(1, 4);
   const pluginIds = Array.from({ length: pluginCount }, (_, i) => `st_${i}`);
-  // Optionally add an empty static plugin to verify empty plugin id reservation!
-  const includeEmptyStatic = rng.bool(0.35);
-  if (includeEmptyStatic) {
-    pluginIds.push("st_empty");
-  }
-
   // Assign each unit a topological rank to guarantee a DAG, then shuffle registration order!
   interface BuiltUnit {
     readonly unitId: string;
-    readonly kind: "provide" | "run";
+    readonly kind: "service" | "task";
     readonly pluginId: string;
     readonly service?: ServiceDefinition<unknown>;
     readonly reqEntries: readonly (readonly [
@@ -2380,7 +2355,7 @@ async function executeBootGraph(
 
     builtUnits.push({
       unitId: `P:${svc.id}`,
-      kind: "provide",
+      kind: "service",
       pluginId,
       service: svc,
       reqEntries,
@@ -2398,7 +2373,7 @@ async function executeBootGraph(
     const pluginId = pluginIds[rng.int(0, pluginCount - 1)]!;
     const reqEntries: [string, ServiceDefinition<unknown>][] = [];
     const optEntries: [string, ServiceDefinition<unknown>][] = [];
-    // First boot.run registers a static key into registryService to test static+dynamic shared DisposeScope!
+    // First boot.task registers a static key into registryService to test unit and extension shared DisposeScope!
     if (r === 0) {
       reqEntries.push(["registry", registrySvcUnknown]);
     }
@@ -2409,7 +2384,7 @@ async function executeBootGraph(
     }
     builtUnits.push({
       unitId: `R:${pluginId}:${r}`,
-      kind: "run",
+      kind: "task",
       pluginId,
       reqEntries,
       optEntries,
@@ -2442,7 +2417,7 @@ async function executeBootGraph(
   // Record dependency graph edges in oracle for independent reverse-topo disposal check!
   const providerUnitByService = new Map<AnyServiceDefinition, string>();
   for (const u of builtUnits) {
-    if (u.kind === "provide" && u.service) {
+    if (u.kind === "service" && u.service) {
       providerUnitByService.set(u.service, u.unitId);
     }
   }
@@ -2510,18 +2485,21 @@ async function executeBootGraph(
     return bag;
   };
 
-  const staticPlugins: StaticPluginDefinition[] = pluginIds.map((pluginId) =>
-    defineStaticPlugin(pluginId, (boot) => {
+  const declaredIds = pluginIds.filter(
+    (id) => unitsByPlugin.get(id)!.length > 0,
+  );
+  const bootDefinitions: PluginDefinition[] = declaredIds.map((pluginId) =>
+    testPlugin(pluginId, (boot) => {
       if (!Object.isFrozen(boot)) {
-        oracle.fail("PHASE_MONOTONIC", "BootRegisterContext is not frozen");
+        oracle.fail("PHASE_MONOTONIC", "Registrar is not frozen");
       }
-      oracle.revokedContexts.push({ kind: "boot_register", ctx: boot });
+      oracle.revokedContexts.push({ kind: "registrar", ctx: boot });
       if (rng.bool(0.25)) {
         runHostMatrixProbe(
           host,
           oracle,
           telemetry,
-          "boot_register",
+          "registrar",
           dummyDyn,
           pool.publicServices[0]!,
           [],
@@ -2537,7 +2515,7 @@ async function executeBootGraph(
           if (activeUnitId !== null) {
             oracle.fail(
               "PHASE_MONOTONIC",
-              `Static unit "${u.unitId}" overlapped with still-running "${activeUnitId}"`,
+              `Boot unit "${u.unitId}" overlapped with still-running "${activeUnitId}"`,
             );
           }
           activeUnitId = u.unitId;
@@ -2622,8 +2600,8 @@ async function executeBootGraph(
             );
           }
 
-          // Static boot.run[0] registers a static key into registryService via DisposeScope
-          if (u.kind === "run" && u.reqEntries[0]?.[0] === "registry") {
+          // Boot task[0] registers a static key into registryService via DisposeScope
+          if (u.kind === "task" && u.reqEntries[0]?.[0] === "registry") {
             const reg = (ctx.deps as { registry: ScopedMap<string, string> })
               .registry;
             reg.register(ctx, `static_key_${u.unitId}`, "static");
@@ -2661,7 +2639,7 @@ async function executeBootGraph(
 
             oracle.registerHook({
               hookId,
-              kind: "static",
+              kind: "dispose",
               ownerId: u.pluginId,
               unitId: u.unitId,
               expectedRuns: duplicateCount,
@@ -2790,7 +2768,7 @@ async function executeBootGraph(
           const finish = (): unknown => {
             activeUnitId = null;
             if (willFailHere) {
-              if (failKind === "undef_provide" && u.kind === "provide") {
+              if (failKind === "undef_provide" && u.kind === "service") {
                 actualPrimaryFailure = {
                   kind: "zeroCode",
                   code: "INVALID_SERVICE_VALUE",
@@ -2808,11 +2786,11 @@ async function executeBootGraph(
               actualPrimaryFailure = { kind: "exact", value: boom };
               throw boom;
             }
-            if (u.kind === "provide" && u.service) {
+            if (u.kind === "service" && u.service) {
               producedValues.set(u.service, u.value);
               return u.value;
             }
-            return rng.bool(0.5) ? undefined : 42; // boot.run ignores return value
+            return rng.bool(0.5) ? undefined : 42; // boot.task ignores return value
           };
 
           if (u.isAsync) {
@@ -2843,23 +2821,23 @@ async function executeBootGraph(
           return finish();
         };
 
-        if (u.kind === "provide") {
-          boot.provide(u.service!, {
+        if (u.kind === "service") {
+          boot.service(u.service!, {
             ...(depsBag !== undefined ? { deps: depsBag } : {}),
             ...(optDepsBag !== undefined ? { optDeps: optDepsBag } : {}),
             create: runUnitBody,
           });
-          // Occasionally test caught-and-recovered duplicate/invalid boot.provide without corrupting state!
+          // Occasionally test caught-and-recovered duplicate/invalid boot.service without corrupting state!
           if (rng.bool(0.15)) {
             bumpCounter(
               telemetry.adversarialFeatures,
               "caught_dup_provide_recovery",
             );
             try {
-              boot.provide(u.service!, { create: () => "hijack" });
+              boot.service(u.service!, { create: () => "hijack" });
               oracle.fail(
                 "ID_SPACE_CONSISTENCY",
-                "Duplicate boot.provide did not throw",
+                "Duplicate boot.service did not throw",
               );
             } catch (err) {
               assertZeroError(
@@ -2871,8 +2849,8 @@ async function executeBootGraph(
               );
             }
             try {
-              boot.run("bad-run-spec", {} as never);
-              oracle.fail("PLANNER", "Invalid boot.run did not throw");
+              boot.task("bad-run-spec", {} as never);
+              oracle.fail("PLANNER", "Invalid boot.task did not throw");
             } catch (err) {
               assertZeroError(
                 err,
@@ -2884,7 +2862,7 @@ async function executeBootGraph(
             }
           }
         } else {
-          boot.run(u.unitId, {
+          boot.task(u.unitId, {
             ...(depsBag !== undefined ? { deps: depsBag } : {}),
             ...(optDepsBag !== undefined ? { optDeps: optDepsBag } : {}),
             execute: runUnitBody as (
@@ -2903,7 +2881,7 @@ async function executeBootGraph(
   );
 
   // Also test caller-array mutation resilience!
-  const bootInput = [...staticPlugins];
+  const bootInput = [...bootDefinitions];
   const timelineBefore = oracle.disposeTimeline.length;
   oracle.phase = "booting";
   const bootP = callAsyncNeverSyncThrow(
@@ -2916,9 +2894,9 @@ async function executeBootGraph(
   if (!injectExecFailure) {
     await bootP;
     await Promise.all(microtaskRevokeChecks);
-    for (const id of pluginIds) oracle.staticPluginIds.add(id);
+    for (const id of declaredIds) oracle.residentIds.add(id);
     for (const u of builtUnits) {
-      if (u.kind === "provide" && u.service) {
+      if (u.kind === "service" && u.service) {
         oracle.bindings.set(u.service, {
           service: u.service,
           serviceId: u.service.id,
@@ -3001,7 +2979,7 @@ export async function runConcurrentAsyncEpisode(
   const host = createHost();
   const oracle = new HostOracle(seed);
   const pool = createServicePool(seed);
-  const dummyDyn = defineDynamicPlugin(`conc_dummy_${seed}`, () => {});
+  const dummyDyn = testExtension(`conc_dummy_${seed}`, () => {});
 
   const failBoot = rng.bool(0.35);
   const interruptStart = !failBoot && rng.bool(0.5);
@@ -3024,8 +3002,8 @@ export async function runConcurrentAsyncEpisode(
     ? pickThrownValue(rng, "conc-dispose-fail", telemetry)
     : undefined;
 
-  const p = defineStaticPlugin("conc_static", (boot) => {
-    boot.provide(svcA, {
+  const p = testPlugin("conc_static", (boot) => {
+    boot.service(svcA, {
       create: async (ctx) => {
         oracle.revokedContexts.push({ kind: "boot_unit", ctx });
         oracle.registerHook({
@@ -3037,7 +3015,7 @@ export async function runConcurrentAsyncEpisode(
         });
         oracle.registerHook({
           hookId: "conc:a:h0",
-          kind: "static",
+          kind: "dispose",
           ownerId: "conc_static",
           unitId: "A",
           expectedRuns: 1,
@@ -3056,7 +3034,7 @@ export async function runConcurrentAsyncEpisode(
             "shutdown_stop",
             dummyDyn,
             svcA,
-            oracle.mounted.map((m) => m.plugin),
+            oracle.mounted.map((m) => m.id),
           );
           await stopGate.promise;
         });
@@ -3075,7 +3053,7 @@ export async function runConcurrentAsyncEpisode(
         return "valA";
       },
     });
-    boot.provide(svcB, {
+    boot.service(svcB, {
       deps: { a: svcA },
       create: async (ctx) => {
         oracle.revokedContexts.push({ kind: "boot_unit", ctx });
@@ -3158,11 +3136,11 @@ export async function runConcurrentAsyncEpisode(
     return;
   }
 
-  // Boot succeeds -> mount dynamic plugin -> enter start() suspended on startGate!
+  // Boot succeeds -> mount extension -> enter start() suspended on startGate!
   await bootPromise;
   await Promise.all(oracle.pendingProbeAssertions.splice(0));
   oracle.phase = "booted";
-  oracle.staticPluginIds.add("conc_static");
+  oracle.residentIds.add("conc_static");
   oracle.bindings.set(svcA, {
     service: svcA,
     serviceId: svcA.id,
@@ -3177,11 +3155,11 @@ export async function runConcurrentAsyncEpisode(
   });
   assertAllInvariants(host, oracle, telemetry, pool.allServices);
 
-  // Mount a dynamic plugin that also probes shutdown inside Stage 2 (dynamic unmount)
-  const d1 = defineDynamicPlugin("conc_d1", (ctx) => {
+  // Mount an extension that also probes shutdown inside Stage 2 (extension unmount)
+  const d1 = testExtension("conc_d1", (ctx) => {
     oracle.registerHook({
       hookId: "conc:d1:h0",
-      kind: "dynamic",
+      kind: "unmount",
       ownerId: "conc_d1",
       expectedRuns: 1,
     });
@@ -3225,7 +3203,7 @@ export async function runConcurrentAsyncEpisode(
     "concurrent_start",
     dummyDyn,
     svcA,
-    [d1],
+    [d1.id],
   );
 
   let s1: Promise<void>;
@@ -3362,7 +3340,7 @@ export async function runConcurrentAsyncEpisode(
  * - All-sync-throwing static onDispose hooks in shutdown()
  * - Empty staticHooks concurrent shutdown()
  * - Static create() returning an object whose `.then` getter throws
- * - Full mutable unfrozen dynamic plugin id-mutation & corruption attack lifecycle
+ * - Full mutable unfrozen extension id-mutation & corruption attack lifecycle
  */
 export async function runEdgeTimingEpisode(
   seed: number,
@@ -3382,8 +3360,8 @@ export async function runEdgeTimingEpisode(
     const p1 = callAsyncNeverSyncThrow(
       () =>
         host.boot([
-          defineStaticPlugin("p1", (boot) => {
-            boot.provide(svc, {
+          testPlugin("p1", (boot) => {
+            boot.service(svc, {
               create: isAsync
                 ? async () => {
                     await gate.promise;
@@ -3397,7 +3375,7 @@ export async function runEdgeTimingEpisode(
       oracle,
     );
     const p2 = callAsyncNeverSyncThrow(
-      () => host.boot([defineStaticPlugin("p2", () => {})]),
+      () => host.boot([testPlugin("p2", () => {})]),
       "edge:boot#2",
       oracle,
     );
@@ -3427,8 +3405,8 @@ export async function runEdgeTimingEpisode(
     const err1 = pickThrownValue(rng, "all-sync-1", telemetry);
     const err2 = pickThrownValue(rng, "all-sync-2", telemetry);
     await host.boot([
-      defineStaticPlugin("sync-throwers", (boot) => {
-        boot.run("sync-throwers-run", {
+      testPlugin("sync-throwers", (boot) => {
+        boot.task("sync-throwers-run", {
           execute: (ctx) => {
             ctx.onDispose(() => {
               throw err1;
@@ -3448,7 +3426,7 @@ export async function runEdgeTimingEpisode(
     if (host.phase() !== "shutting_down") {
       oracle.fail(
         "PHASE_MONOTONIC",
-        `Expected shutting_down synchronously even when all static hooks throw synchronously, got "${host.phase()}"`,
+        `Expected shutting_down synchronously even when all unit hooks throw synchronously, got "${host.phase()}"`,
       );
     }
     const s2 = host.shutdown();
@@ -3519,8 +3497,8 @@ export async function runEdgeTimingEpisode(
     let rolledBack = false;
     let leakedCtx: BootContext<unknown, unknown> | undefined;
     const bootP = host.boot([
-      defineStaticPlugin("bad-then", (boot) => {
-        boot.provide(svc, {
+      testPlugin("bad-then", (boot) => {
+        boot.service(svc, {
           create: (ctx) => {
             leakedCtx = ctx;
             ctx.onDispose(() => {
@@ -3563,20 +3541,21 @@ export async function runEdgeTimingEpisode(
   }
 
   if (scenario === 4) {
-    // 5. Full mutable unfrozen dynamic plugin id-mutation & corruption lifecycle
+    // 5. Full mutable unfrozen extension id-mutation & corruption lifecycle
     const host = createHost();
     await host.boot([]);
     let disposed = 0;
     const mut: Record<string, unknown> = {
       id: "alpha",
-      kind: "dynamic",
-      mount(ctx: MountContext) {
-        ctx.onDispose(() => {
-          disposed += 1;
+      register(r: Registrar) {
+        r.ext((ctx: MountContext) => {
+          ctx.onDispose(() => {
+            disposed += 1;
+          });
         });
       },
     };
-    const mutPlugin = mut as unknown as DynamicPluginDefinition;
+    const mutPlugin = mut as unknown as PluginDefinition;
     host.mount(mutPlugin);
 
     // Mutate id from "alpha" -> "beta"
@@ -3590,7 +3569,7 @@ export async function runEdgeTimingEpisode(
     }
     // Original snapshotted id "alpha" is still reserved
     try {
-      host.mount(defineDynamicPlugin("alpha", () => {}));
+      host.mount(testExtension("alpha", () => {}));
       oracle.fail(
         "ID_SPACE_CONSISTENCY",
         "Snapshotted id alpha was not reserved",
@@ -3599,37 +3578,28 @@ export async function runEdgeTimingEpisode(
       assertZeroError(err, "DUPLICATE_PLUGIN", oracle, telemetry, "mut-alpha");
     }
     // New id "beta" IS free and mounts cleanly!
-    const beta = defineDynamicPlugin("beta", () => {});
+    const beta = testExtension("beta", () => {});
     host.mount(beta);
 
-    // Corrupt mut completely -> unmount(mutPlugin) must still succeed by object ref & free "alpha"
+    // Unmount uses the original ID even if the definition is no longer valid.
     mut.id = "";
-    mut.kind = "broken";
-    mut.mount = null;
-    if (host.unmount(mutPlugin) !== true || disposed !== 1) {
+    mut.register = null;
+    if (host.unmount("alpha") !== true || disposed !== 1) {
       oracle.fail(
         "MOUNT_ATOMICITY",
         "Corrupted mounted plugin failed to unmount",
       );
     }
     // "beta" must remain mounted untouched!
-    const remaining = host.mountedPlugins();
-    if (remaining.length !== 1 || remaining[0] !== beta) {
+    const remaining = host.inspect().plugins;
+    if (remaining.length !== 1 || remaining[0]?.pluginId !== beta.id) {
       oracle.fail("MOUNTED_EXACT_SNAPSHOT", "Unmounting mut affected beta");
     }
     // Original id "alpha" is now freed!
-    const alpha2 = defineDynamicPlugin("alpha", () => {});
+    const alpha2 = testExtension("alpha", () => {});
     host.mount(alpha2);
-    // Second unmount of now-unmounted corrupted mutPlugin rejects with INVALID_ARGUMENT
-    try {
-      host.unmount(mutPlugin);
-      oracle.fail(
-        "MOUNT_ATOMICITY",
-        "Second unmount of corrupted unmounted plugin did not reject",
-      );
-    } catch (err) {
-      assertZeroError(err, "INVALID_ARGUMENT", oracle, telemetry, "mut-2nd");
-    }
+    if (!host.unmount("alpha") || disposed !== 1)
+      oracle.fail("MOUNT_ATOMICITY", "Failed to detach the replacement by ID");
     await host.shutdown();
     return;
   }
@@ -3650,21 +3620,22 @@ export async function runEdgeTimingEpisode(
     } as unknown as ServiceDefinition<string>;
 
     await host.boot([
-      defineStaticPlugin("core", (boot) => {
-        boot.provide(hostileSvc, { create: () => "safe-val" });
+      testPlugin("core", (boot) => {
+        boot.service(hostileSvc, { create: () => "safe-val" });
       }),
     ]);
 
     // Attack A: mountAll([p1, hostileP2]) where hostileP2.id getter tries to mount(p1) or shutdown()!
     let p1MountCalls = 0;
-    const p1 = defineDynamicPlugin("p1", () => {
+    const p1 = testExtension("p1", () => {
       p1MountCalls += 1;
     });
     const attackMode = rng.int(0, 2);
     let getterReentryRejected = false;
     const hostileP2 = {
-      kind: "dynamic",
-      mount() {},
+      register(r: Registrar) {
+        r.ext(() => {});
+      },
       get id() {
         if (attackMode === 0) {
           try {
@@ -3703,7 +3674,7 @@ export async function runEdgeTimingEpisode(
           );
         } else {
           try {
-            host.unmount(p1);
+            host.unmount("probe");
           } catch (err) {
             assertZeroError(
               err,
@@ -3717,7 +3688,7 @@ export async function runEdgeTimingEpisode(
         }
         return "p2";
       },
-    } as unknown as DynamicPluginDefinition;
+    } as unknown as PluginDefinition;
 
     host.mountAll([p1, hostileP2]);
     await Promise.all(oracle.pendingProbeAssertions.splice(0));
@@ -3734,37 +3705,27 @@ export async function runEdgeTimingEpisode(
       );
     }
 
-    // Attack B: unmount(notMountedHostile) where validation getter tries to mount/shutdown!
-    let unmountGetterRejected = false;
-    const notMountedHostile = {
-      kind: "dynamic",
-      mount() {},
-      get id() {
-        try {
-          host.mount(defineDynamicPlugin("sneak", () => {}));
-        } catch (err) {
-          assertZeroError(
-            err,
-            "REENTRANT_OPERATION",
-            oracle,
-            telemetry,
-            "unmount-getter-mount",
-          );
-          unmountGetterRejected = true;
-        }
-        return "not-mounted";
+    // Invalid ID arguments cannot trigger user code through property access or coercion.
+    const hostileId = new Proxy(
+      {},
+      {
+        get() {
+          throw Error("Unexpected unmount argument access");
+        },
       },
-    } as unknown as DynamicPluginDefinition;
-    if (host.unmount(notMountedHostile) !== false) {
-      oracle.fail("MOUNT_ATOMICITY", "unmount(notMountedHostile) != false");
-    }
-    if (!unmountGetterRejected) {
-      oracle.fail(
-        "PHASE_MONOTONIC",
-        "unmount() preflight getter re-entrancy was NOT rejected!",
+    );
+    try {
+      host.unmount(hostileId as string);
+      oracle.fail("MOUNT_ATOMICITY", "Non-string plugin ID accepted");
+    } catch (err) {
+      assertZeroError(
+        err,
+        "INVALID_ARGUMENT",
+        oracle,
+        telemetry,
+        "unmount(proxy)",
       );
     }
-
     // Attack C: host.use(hostileSvc) getter tries to shutdown() mid-use!
     svcArmed = true;
     const val = host.use(hostileSvc);
@@ -3778,8 +3739,8 @@ export async function runEdgeTimingEpisode(
 
     // Attack D: mountAll(hostileArray) where array element getter tries to call host.shutdown()!
     let arrayGetterRejected = false;
-    const p3 = defineDynamicPlugin("p3", () => {});
-    const hostileArray: DynamicPluginDefinition[] = [];
+    const p3 = testExtension("p3", () => {});
+    const hostileArray: PluginDefinition[] = [];
     Object.defineProperty(hostileArray, 0, {
       enumerable: true,
       get() {
@@ -3861,7 +3822,7 @@ export async function runEdgeTimingEpisode(
     let rolledBack = false;
     try {
       host.mount(
-        defineDynamicPlugin("evil-p-mount", ((ctx: MountContext) => {
+        testExtension("evil-p-mount", ((ctx: MountContext) => {
           ctx.onDispose(() => {
             rolledBack = true;
           });
@@ -3883,12 +3844,12 @@ export async function runEdgeTimingEpisode(
     }
 
     // Dynamic onDispose returning evil rejected Promise -> DISPOSE_FAILED containing ASYNC_NOT_SUPPORTED!
-    const dyn = defineDynamicPlugin("evil-p-dispose", (ctx) => {
+    const dyn = testExtension("evil-p-dispose", (ctx) => {
       ctx.onDispose((() => makeEvilRejectedPromise()) as unknown as () => void);
     });
     host.mount(dyn);
     try {
-      host.unmount(dyn);
+      host.unmount(dyn.id);
       oracle.fail("ERROR_AGGREGATION_CONTRACT", "evil-p-dispose did not throw");
     } catch (err) {
       assertDisposeFailedContract(
@@ -3910,8 +3871,8 @@ export async function runEdgeTimingEpisode(
   let thenReads = 0;
   let thenCalled = false;
   await host.boot([
-    defineStaticPlugin("oneshot", (boot) => {
-      boot.provide(svc, {
+    testPlugin("oneshot", (boot) => {
+      boot.service(svc, {
         create: () => {
           // oxlint-disable-next-line unicorn/no-thenable -- intentionally testing single-read .then TOCTOU
           return Object.defineProperty({}, "then", {

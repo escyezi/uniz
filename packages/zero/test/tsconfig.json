@@ -4,6 +4,6 @@
     "lib": ["ESNext"],
     "types": ["bun"]
   },
-  "include": ["**/*.ts", "../sheriff.config.ts"],
+  "include": ["**/*.ts", "../example/**/*.ts", "../sheriff.config.ts"],
   "exclude": ["node_modules"]
 }

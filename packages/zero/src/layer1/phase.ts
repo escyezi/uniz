@@ -35,7 +35,7 @@ export interface HostPhaseController {
   /**
    * Executes a host observer callback (`onEvent` / `onEventError`) under the observer guard,
    * blocking `boot`, `start`, `mount`, `mountAll`, `unmount`, `use`, `tryUse`, and `shutdown`
-   * with `REENTRANT_OPERATION` while allowing pure inspection methods (`phase`, `mountedPlugins`, `inspect`).
+   * with `REENTRANT_OPERATION` while allowing pure inspection methods (`phase`, `inspect`).
    */
   runObserver(fn: () => void): void;
 

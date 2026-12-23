@@ -1,34 +1,34 @@
 import type {
-  BootRegisterContext,
+  Registrar,
   MountContext,
   ServiceDefinition,
 } from "../../layer0/index.ts";
 
 /**
- * Validates `boot` in a single read of `boot.provide` and registers a stateless static service provider.
+ * Validates `r` in a single read of `r.service` and registers a stateless service provider.
  *
- * @throws {TypeError} When `boot` is not a non-null object or `boot.provide` is not a function.
+ * @throws {TypeError} When `r` is not a non-null object or `r.service` is not a function.
  */
 export function provideService<T>(
-  boot: unknown,
+  r: unknown,
   service: ServiceDefinition<T>,
   create: () => T,
   context: string,
 ): void {
-  if (typeof boot !== "object" || boot === null) {
-    throw new TypeError(`${context}: boot must be a non-null object.`);
+  if (typeof r !== "object" || r === null) {
+    throw new TypeError(`${context}: r must be a non-null object.`);
   }
-  const provide = (boot as Record<string, unknown>)["provide"];
-  if (typeof provide !== "function") {
-    throw new TypeError(`${context}: boot.provide must be a function.`);
+  const declare = (r as Record<string, unknown>)["service"];
+  if (typeof declare !== "function") {
+    throw new TypeError(`${context}: r.service must be a function.`);
   }
   (
-    provide as (
-      this: BootRegisterContext,
+    declare as (
+      this: Registrar,
       svc: ServiceDefinition<T>,
       spec: { readonly create: () => T },
     ) => void
-  ).call(boot as BootRegisterContext, service, { create });
+  ).call(r as Registrar, service, { create });
 }
 
 /**

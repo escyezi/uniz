@@ -1,9 +1,11 @@
+import { collectPlugins } from "../../src/layer1/collector.ts";
+import { validatePlugin } from "../../src/layer1/validate.ts";
+import type { Registrar } from "../../src/layer0/index.ts";
 import { describe, expect, test } from "bun:test";
 import { defineService } from "../../src/layer0/service.ts";
 import { ZeroError } from "../../src/layer1/errors.ts";
 import { createServiceRegistry } from "../../src/layer1/registry.ts";
 import {
-  createBootCollector,
   createBootUnitScope,
   createMountScope,
   runAsyncDisposeHooks,
@@ -13,129 +15,113 @@ import {
 import { createDeferred, expectZeroError } from "./test_helpers.ts";
 
 describe("layer1 scope primitives", () => {
-  test("createBootCollector collects provide/run units, enforces service and per-plugin run name uniqueness, revocation, and sealing", () => {
-    const collector = createBootCollector();
-    expect(collector.phase()).toBe("collecting");
-
+  test("collector checks service and task conflicts, preserves order and revokes each registrar", () => {
     const svcA = defineService<string>("core:a");
     const svcAForged = defineService<string>("core:a");
     const svcB = defineService<number>("core:b");
 
-    const scope1 = collector.createScope("p1");
-    expect(Object.isFrozen(scope1.ctx)).toBe(true);
-    expect(scope1.ctx.id).toBe("p1");
+    let first!: Registrar;
+    const a = validatePlugin({
+      id: "p1",
+      register(r: Registrar) {
+        first = r;
+        expect(Object.isFrozen(r)).toBe(true);
+        expect(r.id).toBe("p1");
 
-    scope1.ctx.provide(svcA, { create: () => "a" });
-    scope1.ctx.run("init-a", { deps: { a: svcA }, execute: () => {} });
-    scope1.ctx.run("watch-b", { optDeps: { b: svcB }, execute: () => {} });
+        r.service(svcA, { create: () => "a" });
+        r.task("init-a", { deps: { a: svcA }, execute: () => {} });
+        r.task("watch-b", { optDeps: { b: svcB }, execute: () => {} });
 
-    // Immediate duplicate ref and duplicate id checks leave prior unit intact.
-    const dupRef = expectZeroError(
-      () => scope1.ctx.provide(svcA, { create: () => "a2" }),
-      "DUPLICATE_SERVICE",
-    );
-    expect(dupRef.message).toContain('plugin "p1"');
-    expect(dupRef.details).toEqual({
-      serviceId: "core:a",
-      pluginId: "p1",
-      existingPluginId: "p1",
-      sameReference: true,
+        // Immediate duplicate ref and duplicate id checks leave prior unit intact.
+        const dupRef = expectZeroError(
+          () => r.service(svcA, { create: () => "a2" }),
+          "DUPLICATE_SERVICE",
+        );
+        expect(dupRef.message).toContain('plugin "p1"');
+        expect(dupRef.details).toEqual({
+          serviceId: "core:a",
+          pluginId: "p1",
+          existingPluginId: "p1",
+          sameReference: true,
+        });
+
+        const dupId = expectZeroError(
+          () => r.service(svcAForged, { create: () => "a3" }),
+          "DUPLICATE_SERVICE",
+        );
+        expect(dupId.message).toContain(
+          "different ServiceDefinition reference",
+        );
+        expect(dupId.message).toContain('plugin "p1"');
+        expect(dupId.details).toEqual({
+          serviceId: "core:a",
+          pluginId: "p1",
+          existingPluginId: "p1",
+          sameReference: false,
+        });
+
+        // Duplicate task name within the same plugin fails immediately with DUPLICATE_TASK.
+        const dupTask = expectZeroError(
+          () => r.task("init-a", { execute: () => {} }),
+          "DUPLICATE_TASK",
+        );
+        expect(dupTask.details).toEqual({ taskName: "init-a", pluginId: "p1" });
+
+        // Invalid service/task arguments (including missing/whitespace task name) do not corrupt collected units.
+        expectZeroError(
+          () => r.service(null as never, { create: () => 1 }),
+          "INVALID_ARGUMENT",
+        );
+        expectZeroError(
+          () => r.task("", { execute: () => {} }),
+          "INVALID_ARGUMENT",
+        );
+        expectZeroError(
+          () => r.task(" padded ", { execute: () => {} }),
+          "INVALID_ARGUMENT",
+        );
+        expectZeroError(() => r.task("valid", {} as never), "INVALID_ARGUMENT");
+      },
     });
+    const b = validatePlugin({
+      id: "p2",
+      register(second: Registrar) {
+        // The previous registrar has already been revoked.
+        const r = first;
+        const revokedService = expectZeroError(
+          () => r.service(svcB, { create: () => 1 }),
+          "CONTEXT_REVOKED",
+        );
+        expect(revokedService.details).toEqual({
+          contextKind: "registrar",
+          pluginId: "p1",
+        });
+        expectZeroError(
+          () => r.task("after-revoke", { execute: () => {} }),
+          "CONTEXT_REVOKED",
+        );
 
-    const dupId = expectZeroError(
-      () => scope1.ctx.provide(svcAForged, { create: () => "a3" }),
-      "DUPLICATE_SERVICE",
-    );
-    expect(dupId.message).toContain("different ServiceDefinition reference");
-    expect(dupId.message).toContain('plugin "p1"');
-    expect(dupId.details).toEqual({
-      serviceId: "core:a",
-      pluginId: "p1",
-      existingPluginId: "p1",
-      sameReference: false,
+        second.service(svcB, { create: () => 42 });
+        second.task("init-a", { execute: () => {} });
+
+        // Cross-scope duplicate check still catches svcA from p1.
+        expectZeroError(
+          () => second.service(svcA, { create: () => "cross" }),
+          "DUPLICATE_SERVICE",
+        );
+      },
     });
-
-    // Duplicate run name within the same plugin fails immediately with DUPLICATE_RUN.
-    const dupRun = expectZeroError(
-      () => scope1.ctx.run("init-a", { execute: () => {} }),
-      "DUPLICATE_RUN",
-    );
-    expect(dupRun.details).toEqual({ runName: "init-a", pluginId: "p1" });
-
-    // Invalid provide/run arguments (including missing/whitespace run name) do not corrupt collected units.
-    expectZeroError(
-      () => scope1.ctx.provide(null as never, { create: () => 1 }),
-      "INVALID_ARGUMENT",
-    );
-    expectZeroError(
-      () => scope1.ctx.run("", { execute: () => {} }),
-      "INVALID_ARGUMENT",
-    );
-    expectZeroError(
-      () => scope1.ctx.run(" padded ", { execute: () => {} }),
-      "INVALID_ARGUMENT",
-    );
-    expectZeroError(
-      () => scope1.ctx.run("valid", {} as never),
-      "INVALID_ARGUMENT",
-    );
-
-    // Revoking scope1 blocks further provide/run with CONTEXT_REVOKED and structured details.
-    scope1.revoke();
-    const revokedProvide = expectZeroError(
-      () => scope1.ctx.provide(svcB, { create: () => 1 }),
-      "CONTEXT_REVOKED",
-    );
-    expect(revokedProvide.details).toEqual({
-      contextKind: "boot_register",
-      pluginId: "p1",
-    });
-    expectZeroError(
-      () => scope1.ctx.run("after-revoke", { execute: () => {} }),
-      "CONTEXT_REVOKED",
-    );
-
-    // Second scope may reuse run name "init-a" (scoped per plugin) and stays unrevoked when finish() runs.
-    const scope2 = collector.createScope("p2");
-    scope2.ctx.provide(svcB, { create: () => 42 });
-    scope2.ctx.run("init-a", { execute: () => {} });
-
-    // Cross-scope duplicate check still catches svcA from p1.
-    expectZeroError(
-      () => scope2.ctx.provide(svcA, { create: () => "cross" }),
-      "DUPLICATE_SERVICE",
-    );
-
-    const units = collector.finish();
-    expect(collector.phase()).toBe("sealed");
-    expect(Object.isFrozen(units)).toBe(true);
+    const units = collectPlugins([a, b], "boot").flatMap((p) => p.units);
     expect(units.map((u) => [u.kind, u.label])).toEqual([
-      ["provide", 'service "core:a" (plugin "p1")'],
-      ["run", 'boot.run "init-a" (plugin "p1")'],
-      ["run", 'boot.run "watch-b" (plugin "p1")'],
-      ["provide", 'service "core:b" (plugin "p2")'],
-      ["run", 'boot.run "init-a" (plugin "p2")'],
+      ["service", 'service "core:a" (plugin "p1")'],
+      ["task", 'r.task "init-a" (plugin "p1")'],
+      ["task", 'r.task "watch-b" (plugin "p1")'],
+      ["service", 'service "core:b" (plugin "p2")'],
+      ["task", 'r.task "init-a" (plugin "p2")'],
     ]);
 
-    // After sealing: createScope, finish, and unrevoked scope calls all throw INVALID_PHASE.
-    expectZeroError(() => collector.createScope("p3"), "INVALID_PHASE");
-    expectZeroError(() => collector.finish(), "INVALID_PHASE");
-    expectZeroError(
-      () => scope2.ctx.provide(defineService("core:c"), { create: () => 3 }),
-      "INVALID_PHASE",
-    );
-    expectZeroError(
-      () => scope2.ctx.run("late", { execute: () => {} }),
-      "INVALID_PHASE",
-    );
-
-    // Revoked scope still reports CONTEXT_REVOKED first even after collector sealing.
-    expectZeroError(
-      () => scope1.ctx.run("still-revoked", { execute: () => {} }),
-      "CONTEXT_REVOKED",
-    );
+    expectZeroError(() => first.ext(() => {}), "CONTEXT_REVOKED");
   });
-
   test("createBootUnitScope exposes frozen deps/optDeps, records duplicate hooks, validates hooks, and revokes", () => {
     const deps = Object.freeze({ a: "alpha" });
     const optDeps = Object.freeze({ b: undefined });
@@ -221,7 +207,7 @@ describe("layer1 scope primitives", () => {
       () => scope.ctx.use(missing),
       "SERVICE_NOT_FOUND",
     );
-    expect(missingErr.message).toContain('Dynamic plugin "feature" ctx.use()');
+    expect(missingErr.message).toContain('Extension "feature" ctx.use()');
 
     const hook = () => {};
     scope.ctx.onDispose(hook);
@@ -299,12 +285,12 @@ describe("layer1 scope primitives", () => {
       expect(customThenCalled).toBe(false);
       expect(failures.length).toBe(4);
       expect(failures[0]).toEqual({
-        stage: "dynamic",
+        stage: "unmount",
         pluginId: "dyn",
         hookIndex: 4,
         error: boom,
       });
-      expect(failures[1]!.stage).toBe("dynamic");
+      expect(failures[1]!.stage).toBe("unmount");
       expect(failures[1]!.pluginId).toBe("dyn");
       expect(failures[1]!.hookIndex).toBe(3);
       expect(failures[1]!.error).toBeInstanceOf(ZeroError);
@@ -312,7 +298,7 @@ describe("layer1 scope primitives", () => {
         "ASYNC_NOT_SUPPORTED",
       );
       expect((failures[1]!.error as ZeroError).details).toEqual({
-        context: 'Dynamic plugin "dyn" onDispose()',
+        context: 'Extension "dyn" onDispose()',
         pluginId: "dyn",
         hookIndex: 3,
       });
@@ -322,7 +308,7 @@ describe("layer1 scope primitives", () => {
         "ASYNC_NOT_SUPPORTED",
       );
       expect(failures[3]).toEqual({
-        stage: "dynamic",
+        stage: "unmount",
         pluginId: "dyn",
         hookIndex: 1,
         error: undefined,
@@ -337,10 +323,10 @@ describe("layer1 scope primitives", () => {
 
   test("runAsyncStopHooks runs hooks sequentially in LIFO order with AbortSignal and collects stage='stop' failures", async () => {
     const unit = {
-      kind: "run" as const,
+      kind: "task" as const,
       pluginId: "core",
-      runName: "worker",
-      label: 'boot.run "worker" (plugin "core")',
+      taskName: "worker",
+      label: 'r.task "worker" (plugin "core")',
     };
     const ac = new AbortController();
     expect(await runAsyncStopHooks([], unit, ac.signal)).toEqual([]);
@@ -391,18 +377,18 @@ describe("layer1 scope primitives", () => {
       {
         stage: "stop",
         pluginId: "core",
-        unitKind: "run",
-        runName: "worker",
-        unitLabel: 'boot.run "worker" (plugin "core")',
+        unitKind: "task",
+        taskName: "worker",
+        unitLabel: 'r.task "worker" (plugin "core")',
         hookIndex: 2,
         error: asyncErr,
       },
       {
         stage: "stop",
         pluginId: "core",
-        unitKind: "run",
-        runName: "worker",
-        unitLabel: 'boot.run "worker" (plugin "core")',
+        unitKind: "task",
+        taskName: "worker",
+        unitLabel: 'r.task "worker" (plugin "core")',
         hookIndex: 1,
         error: syncErr,
       },
@@ -411,7 +397,7 @@ describe("layer1 scope primitives", () => {
 
   test("runAsyncDisposeHooks runs hooks sequentially in LIFO order and collects attributed failures", async () => {
     const unit = {
-      kind: "provide" as const,
+      kind: "service" as const,
       pluginId: "core",
       serviceId: "core:db",
       label: 'service "core:db" (plugin "core")',
@@ -460,18 +446,18 @@ describe("layer1 scope primitives", () => {
     ]);
     expect(failures).toEqual([
       {
-        stage: "static",
+        stage: "dispose",
         pluginId: "core",
-        unitKind: "provide",
+        unitKind: "service",
         serviceId: "core:db",
         unitLabel: 'service "core:db" (plugin "core")',
         hookIndex: 2,
         error: asyncErr,
       },
       {
-        stage: "static",
+        stage: "dispose",
         pluginId: "core",
-        unitKind: "provide",
+        unitKind: "service",
         serviceId: "core:db",
         unitLabel: 'service "core:db" (plugin "core")',
         hookIndex: 1,

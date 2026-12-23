@@ -1,9 +1,8 @@
+import { testPlugin, testExtension } from "../../fixtures.ts";
 import assert from "node:assert/strict";
 import {
   createHost,
-  defineDynamicPlugin,
   defineService,
-  defineStaticPlugin,
   ZeroError,
   type ZeroErrorCode,
 } from "../../../src/index.ts";
@@ -31,8 +30,8 @@ async function verifyStaticTopology(): Promise<void> {
   const host = createHost();
 
   await host.boot([
-    defineStaticPlugin("consumer", (boot) => {
-      boot.run("consume", {
+    testPlugin("consumer", (boot) => {
+      boot.task("consume", {
         deps: { config },
         optDeps: { privateService, forgedPrivate, absent },
         execute: (ctx) => {
@@ -52,8 +51,8 @@ async function verifyStaticTopology(): Promise<void> {
         },
       });
     }),
-    defineStaticPlugin("config", (boot) => {
-      boot.provide(config, {
+    testPlugin("config", (boot) => {
+      boot.service(config, {
         create: (ctx) => {
           events.push("config:create");
           ctx.onDispose(() => {
@@ -63,8 +62,8 @@ async function verifyStaticTopology(): Promise<void> {
         },
       });
     }),
-    defineStaticPlugin("private", (boot) => {
-      boot.provide(privateService, {
+    testPlugin("private", (boot) => {
+      boot.service(privateService, {
         create: async (ctx) => {
           await Promise.resolve();
           events.push("private:create");
@@ -110,16 +109,16 @@ async function verifyPrivateServiceIsolation(): Promise<void> {
 
   const error = await expectRejectZeroError(
     host.boot([
-      defineStaticPlugin("owner", (boot) => {
-        boot.provide(privateService, {
+      testPlugin("owner", (boot) => {
+        boot.service(privateService, {
           create: () => {
             executions++;
             return "secret";
           },
         });
       }),
-      defineStaticPlugin("intruder", (boot) => {
-        boot.run("steal", {
+      testPlugin("intruder", (boot) => {
+        boot.task("steal", {
           deps: { privateService: forgedPrivate },
           execute: () => {
             executions++;
@@ -141,16 +140,22 @@ async function verifyDynamicLifecycleAndRollback(): Promise<void> {
   await host.boot([]);
   const events: string[] = [];
 
-  const single = defineDynamicPlugin("single", (ctx) => {
+  const single = testExtension("single", (ctx) => {
     events.push("single:mount");
     ctx.onDispose(() => events.push("single:dispose:0"));
     ctx.onDispose(() => events.push("single:dispose:1"));
   });
-  host.mount(single);
-  assert.deepEqual(host.mountedPlugins(), [single]);
-  assert.equal(host.unmount(defineDynamicPlugin("single", () => {})), false);
-  assert.equal(host.unmount(single), true);
-  assert.equal(host.unmount(single), false);
+  assert.equal(host.mount(single), undefined);
+  assert.deepEqual(
+    host
+      .inspect()
+      .plugins.filter((p) => p.mounted)
+      .map((p) => p.pluginId),
+    [single.id],
+  );
+  assert.equal(host.unmount("missing"), false);
+  assert.equal(host.unmount(single.id), true);
+  assert.equal(host.unmount(single.id), false);
   assert.deepEqual(events, [
     "single:mount",
     "single:dispose:1",
@@ -158,7 +163,7 @@ async function verifyDynamicLifecycleAndRollback(): Promise<void> {
   ]);
 
   const mountFailure = new Error("mount failed");
-  const failing = defineDynamicPlugin("failing", (ctx) => {
+  const failing = testExtension("failing", (ctx) => {
     events.push("failing:mount");
     ctx.onDispose(() => events.push("failing:dispose:0"));
     ctx.onDispose(() => events.push("failing:dispose:1"));
@@ -171,7 +176,13 @@ async function verifyDynamicLifecycleAndRollback(): Promise<void> {
       return true;
     },
   );
-  assert.deepEqual(host.mountedPlugins(), []);
+  assert.deepEqual(
+    host
+      .inspect()
+      .plugins.filter((p) => p.mounted)
+      .map((p) => p.pluginId),
+    [],
+  );
   assert.deepEqual(events.slice(-3), [
     "failing:mount",
     "failing:dispose:1",
@@ -180,15 +191,15 @@ async function verifyDynamicLifecycleAndRollback(): Promise<void> {
 
   events.length = 0;
   const batchFailure = new Error("batch failed");
-  const a = defineDynamicPlugin("a", (ctx) => {
+  const a = testExtension("a", (ctx) => {
     events.push("a:mount");
     ctx.onDispose(() => events.push("a:dispose"));
   });
-  const b = defineDynamicPlugin("b", (ctx) => {
+  const b = testExtension("b", (ctx) => {
     events.push("b:mount");
     ctx.onDispose(() => events.push("b:dispose"));
   });
-  const c = defineDynamicPlugin("c", (ctx) => {
+  const c = testExtension("c", (ctx) => {
     events.push("c:mount");
     ctx.onDispose(() => events.push("c:dispose"));
     throw batchFailure;
@@ -208,13 +219,25 @@ async function verifyDynamicLifecycleAndRollback(): Promise<void> {
     "b:dispose",
     "a:dispose",
   ]);
-  assert.deepEqual(host.mountedPlugins(), []);
+  assert.deepEqual(
+    host
+      .inspect()
+      .plugins.filter((p) => p.mounted)
+      .map((p) => p.pluginId),
+    [],
+  );
 
   events.length = 0;
-  host.mountAll([a, b]);
-  assert.deepEqual(host.mountedPlugins(), [a, b]);
-  assert.equal(host.unmount(b), true);
-  assert.equal(host.unmount(a), true);
+  assert.equal(host.mountAll([a, b]), undefined);
+  assert.deepEqual(
+    host
+      .inspect()
+      .plugins.filter((p) => p.mounted)
+      .map((p) => p.pluginId),
+    [a.id, b.id],
+  );
+  assert.equal(host.unmount(b.id), true);
+  assert.equal(host.unmount(a.id), true);
   assert.deepEqual(events, ["a:mount", "b:mount", "b:dispose", "a:dispose"]);
   assert.equal(host.phase(), "booted");
   await host.shutdown();
@@ -229,8 +252,8 @@ async function verifyConcurrentShutdown(): Promise<void> {
   let nested: Promise<void> | undefined;
 
   await host.boot([
-    defineStaticPlugin("gated", (boot) => {
-      boot.run("gated-dispose", {
+    testPlugin("gated", (boot) => {
+      boot.task("gated-dispose", {
         execute: (ctx) => {
           ctx.onDispose(async () => {
             nested = host.shutdown();
@@ -261,8 +284,8 @@ async function verifyRollbackFailureAggregation(): Promise<void> {
 
   const error = await expectRejectZeroError(
     host.boot([
-      defineStaticPlugin("rollback", (boot) => {
-        boot.run("started", {
+      testPlugin("rollback", (boot) => {
+        boot.task("started", {
           execute: (ctx) => {
             ctx.onDispose(() => {
               events.push("dispose:0");
@@ -274,7 +297,7 @@ async function verifyRollbackFailureAggregation(): Promise<void> {
             });
           },
         });
-        boot.run("failure", {
+        boot.task("failure", {
           execute: () => {
             throw primary;
           },
@@ -304,14 +327,14 @@ async function verifyRollbackFailureAggregation(): Promise<void> {
 
 async function verifyDisposeFailureAggregation(): Promise<void> {
   const host = createHost();
-  const dynamicFailure = new Error("dynamic cleanup failed");
-  const staticFailure0 = new Error("static cleanup 0 failed");
-  const staticFailure1 = new Error("static cleanup 1 failed");
+  const dynamicFailure = new Error("extension cleanup failed");
+  const staticFailure0 = new Error("unit cleanup 0 failed");
+  const staticFailure1 = new Error("unit cleanup 1 failed");
   const events: string[] = [];
 
   await host.boot([
-    defineStaticPlugin("dispose", (boot) => {
-      boot.run("static", {
+    testPlugin("dispose", (boot) => {
+      boot.task("static", {
         execute: (ctx) => {
           ctx.onDispose(() => {
             events.push("static:0");
@@ -327,7 +350,7 @@ async function verifyDisposeFailureAggregation(): Promise<void> {
     }),
   ]);
   host.mount(
-    defineDynamicPlugin("dynamic", (ctx) => {
+    testExtension("dynamic", (ctx) => {
       ctx.onDispose(() => events.push("dynamic:0"));
       ctx.onDispose(() => {
         events.push("dynamic:1");
@@ -351,9 +374,9 @@ async function verifyDisposeFailureAggregation(): Promise<void> {
       error: failure.error,
     })),
     [
-      { stage: "dynamic", hookIndex: 1, error: dynamicFailure },
-      { stage: "static", hookIndex: 1, error: staticFailure1 },
-      { stage: "static", hookIndex: 0, error: staticFailure0 },
+      { stage: "unmount", hookIndex: 1, error: dynamicFailure },
+      { stage: "dispose", hookIndex: 1, error: staticFailure1 },
+      { stage: "dispose", hookIndex: 0, error: staticFailure0 },
     ],
   );
   assert.deepEqual(events, ["dynamic:1", "dynamic:0", "static:1", "static:0"]);
@@ -372,8 +395,8 @@ async function verifyStartStopAndAbortSignal(): Promise<void> {
   const ingressSvc = defineService<string>("runtime:ingress");
 
   await host.boot([
-    defineStaticPlugin("core", (boot) => {
-      boot.provide(dbSvc, {
+    testPlugin("core", (boot) => {
+      boot.service(dbSvc, {
         create: (ctx) => {
           ctx.onDispose(() => {
             events.push("dispose:db");
@@ -381,7 +404,7 @@ async function verifyStartStopAndAbortSignal(): Promise<void> {
           return "db";
         },
       });
-      boot.provide(ingressSvc, {
+      boot.service(ingressSvc, {
         deps: { db: dbSvc },
         create: (ctx) => {
           ctx.onStart(async (signal) => {
@@ -401,7 +424,7 @@ async function verifyStartStopAndAbortSignal(): Promise<void> {
   assert.equal(host.phase(), "booted");
 
   host.mount(
-    defineDynamicPlugin("dyn", (ctx) => {
+    testExtension("dyn", (ctx) => {
       events.push("mount:dyn");
       ctx.onDispose(() => {
         events.push("unmount:dyn");
@@ -426,6 +449,56 @@ async function verifyStartStopAndAbortSignal(): Promise<void> {
   ]);
 }
 
+async function verifyUnifiedBoot(): Promise<void> {
+  const host = createHost();
+  const token = defineService<number>("value");
+  const log: string[] = [];
+  const ext = testExtension("removable", (ctx) => {
+    log.push(String(ctx.use(token)));
+    ctx.onDispose(() => log.push("detached"));
+  });
+  const result = await host.boot([
+    ext,
+    testPlugin("core", (r) => {
+      r.service(token, { create: () => 42 });
+      r.task("read", {
+        deps: { token },
+        execute(ctx) {
+          log.push("task:" + ctx.deps.token);
+          ctx.onDispose(() => {
+            log.push("disposed");
+          });
+        },
+      });
+      r.ext((ctx) => {
+        log.push("mounted");
+        ctx.onDispose(() => log.push("unmounted"));
+      });
+    }),
+  ]);
+  assert.equal(result, undefined);
+  assert.throws(() => host.unmount("core"), {
+    code: "PLUGIN_NOT_REMOVABLE",
+    details: { pluginId: "core", operation: "unmount" },
+  });
+  assert.equal(host.use(token), 42);
+  assert.equal(host.unmount(ext.id), true);
+  assert.equal(host.unmount(ext.id), false);
+  host.mount(ext);
+  assert.equal(host.unmount(ext.id), true);
+  await host.shutdown();
+  assert.deepEqual(log, [
+    "task:42",
+    "42",
+    "mounted",
+    "detached",
+    "42",
+    "detached",
+    "unmounted",
+    "disposed",
+  ]);
+}
+
 async function main(): Promise<void> {
   await verifyStaticTopology();
   await verifyPrivateServiceIsolation();
@@ -434,6 +507,7 @@ async function main(): Promise<void> {
   await verifyRollbackFailureAggregation();
   await verifyDisposeFailureAggregation();
   await verifyStartStopAndAbortSignal();
+  await verifyUnifiedBoot();
   console.log("Cross-runtime smoke verification passed.");
 }
 

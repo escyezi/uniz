@@ -1,4 +1,3 @@
-import { expect } from "bun:test";
 import { type DisposeScope, ZeroError } from "../../src/index.ts";
 
 export interface ManualScope {
@@ -41,37 +40,4 @@ export function createManualScope(id: string): ManualScope {
   };
 }
 
-export interface TrackedRef {
-  readonly label: string;
-  readonly ref: WeakRef<object>;
-}
-
-export function trackRef(label: string, value: object): TrackedRef {
-  return { label, ref: new WeakRef(value) };
-}
-
-function aliveRefLabels(refs: readonly TrackedRef[]): string[] {
-  return refs
-    .filter(({ ref }) => ref.deref() !== undefined)
-    .map(({ label }) => label);
-}
-
-async function collectGarbage(): Promise<void> {
-  Bun.gc(true);
-  await Promise.resolve();
-  await new Promise<void>((resolve) => {
-    setImmediate(resolve);
-  });
-}
-
-export async function expectCollected(
-  refs: readonly TrackedRef[],
-): Promise<void> {
-  for (let attempt = 0; attempt < 12; attempt++) {
-    await collectGarbage();
-    if (aliveRefLabels(refs).length === 0) {
-      return;
-    }
-  }
-  expect(aliveRefLabels(refs)).toEqual([]);
-}
+export { expectCollected, trackRef, type TrackedRef } from "../weak_refs.ts";

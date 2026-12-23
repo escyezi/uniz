@@ -1,5 +1,5 @@
 import {
-  type BootRegisterContext,
+  type Registrar,
   defineService,
   type MountContext,
   type ServiceDefinition,
@@ -16,28 +16,28 @@ import {
 } from "./pipeline.ts";
 
 /**
- * Stateless single-token declarative blueprint for a static pipeline service.
- * Each `Host` that calls `attach(boot)` gets its own isolated `Pipeline` instance.
+ * Stateless single-token declarative blueprint for a pipeline service.
+ * Each `Host` that calls `attach(r)` gets its own isolated `Pipeline` instance.
  */
 export interface PipelineDefinition<I, O = I> {
   readonly id: string;
   readonly service: ServiceDefinition<Pipeline<I, O>>;
   /**
-   * Registers this pipeline's static service provider inside a static plugin's `register(boot)`.
+   * Registers this pipeline's service provider inside a plugin's `register(r)`.
    *
-   * @throws {TypeError} When `boot` is not a valid `BootRegisterContext`.
-   * @throws {ZeroError} When `boot` is revoked or the service is already registered.
+   * @throws {TypeError} When `r` is not a valid `Registrar`.
+   * @throws {ZeroError} When `r` is revoked or the service is already registered.
    */
-  attach(boot: BootRegisterContext): void;
+  attach(r: Registrar): void;
   /**
-   * Convenience helper for dynamic plugins: resolves the pipeline from `ctx` and appends `middleware`.
+   * Convenience helper for extensions: resolves the pipeline from `ctx` and appends `middleware`.
    *
    * @throws {TypeError} When `ctx` is invalid or `middleware` is not a function.
    * @throws {ZeroError} When `ctx` is revoked or this pipeline service was not attached.
    */
   add(ctx: MountContext, middleware: PipelineMiddleware<I, O>): void;
   /**
-   * Convenience helper for dynamic plugins: resolves this pipeline from `ctx`.
+   * Convenience helper for extensions: resolves this pipeline from `ctx`.
    *
    * @throws {TypeError} When `ctx` is not a valid `MountContext`.
    * @throws {ZeroError} When `ctx` is revoked or this pipeline service was not attached.
@@ -46,7 +46,7 @@ export interface PipelineDefinition<I, O = I> {
 }
 
 /**
- * Defines a stateless, single-token static pipeline service backed by `createPipeline`.
+ * Defines a stateless, single-token pipeline service backed by `createPipeline`.
  *
  * @throws {TypeError} When `id` is not a non-empty trimmed string.
  */
@@ -57,9 +57,9 @@ export function definePipeline<I, O = I>(id: string): PipelineDefinition<I, O> {
   return Object.freeze({
     id: validatedId,
     service,
-    attach(boot: BootRegisterContext): void {
+    attach(r: Registrar): void {
       provideService(
-        boot,
+        r,
         service,
         () => createPipeline<I, O>(),
         `Pipeline("${validatedId}").attach()`,

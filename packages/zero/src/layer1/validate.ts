@@ -1,8 +1,4 @@
-import type {
-  AnyServiceDefinition,
-  DynamicPluginDefinition,
-  StaticPluginDefinition,
-} from "../layer0/index.ts";
+import type { AnyServiceDefinition, PluginRegister } from "../layer0/index.ts";
 import { ZeroError } from "./errors.ts";
 
 /** Validated and snapshotted service definition reference. */
@@ -17,14 +13,18 @@ export type DepSnapshot = readonly (readonly [
   dep: ValidatedService,
 ])[];
 
-/** Validated and snapshotted plugin definition. */
-export interface ValidatedPlugin<TDef, TFn> {
-  readonly ref: TDef;
+/** In-memory pairing of a caller-supplied manifest ID and its synchronous entry. */
+export interface PluginDefinition {
   readonly id: string;
-  readonly fn: TFn;
+  readonly register: PluginRegister;
 }
 
-/** Validated and snapshotted `boot.provide` or `boot.run` specification. */
+/** Validated and snapshotted plugin definition. */
+export interface ValidatedPlugin extends PluginDefinition {
+  readonly ref: PluginDefinition;
+}
+
+/** Validated and snapshotted `r.service` or `r.task` specification. */
 export interface ValidatedSpec<TFn> {
   readonly deps: DepSnapshot;
   readonly optDeps: DepSnapshot;
@@ -84,53 +84,26 @@ export function validateService(
   return { ref, id };
 }
 
-function validatePlugin<TDef, TFn>(
-  value: unknown,
-  expectedKind: "static" | "dynamic",
-  fnKey: "register" | "mount",
-  label: string,
-): ValidatedPlugin<TDef, TFn> {
-  const context = `${label} plugin`;
-  if (typeof value !== "object" || value === null) {
+/** Read each user-controlled property just once. */
+export function validatePlugin(value: unknown): ValidatedPlugin {
+  const context = "PluginDefinition";
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new ZeroError(
       "INVALID_ARGUMENT",
-      `${context} definition must be a non-null object.`,
+      "Plugin definition must be an object.",
       { details: { context } },
     );
   }
-  // Read each property once to defend against mutable or getter-backed unfrozen descriptors.
-  const record = value as Record<string, unknown>;
-  const kind = record["kind"];
-  const fn = record[fnKey];
-  const rawId = record["id"];
-  if (kind !== expectedKind || typeof fn !== "function") {
-    const field = kind !== expectedKind ? "kind" : fnKey;
+  const ref = value as PluginDefinition;
+  const id = assertValidId(ref.id, context);
+  const register = ref.register;
+  if (typeof register !== "function")
     throw new ZeroError(
       "INVALID_ARGUMENT",
-      `${context} definition must have kind "${expectedKind}" and a ${fnKey} function.`,
-      { details: { context, field } },
+      "Plugin register must be a function.",
+      { details: { context, field: "register" } },
     );
-  }
-  const id = assertValidId(rawId, context, "id");
-  return {
-    ref: value as TDef,
-    id,
-    fn: fn as TFn,
-  };
-}
-
-/** Validates a `StaticPluginDefinition` shape and snapshots its `id` and `register` callback in a single read. */
-export function validateStaticPlugin(
-  value: unknown,
-): ValidatedPlugin<StaticPluginDefinition, StaticPluginDefinition["register"]> {
-  return validatePlugin(value, "static", "register", "Static");
-}
-
-/** Validates a `DynamicPluginDefinition` shape and snapshots its `id` and `mount` callback in a single read. */
-export function validateDynamicPlugin(
-  value: unknown,
-): ValidatedPlugin<DynamicPluginDefinition, DynamicPluginDefinition["mount"]> {
-  return validatePlugin(value, "dynamic", "mount", "Dynamic");
+  return { ref, id, register };
 }
 
 function snapshotDeps(
@@ -162,11 +135,11 @@ function snapshotDeps(
   );
 }
 
-/** Validates and snapshots a `boot.provide` or `boot.run` specification in a single property read per field. */
+/** Validates and snapshots a `r.service` or `r.task` specification in a single property read per field. */
 export function validateSpec<TFn>(
   spec: unknown,
   fnKey: "create" | "execute",
-  specName: "provide" | "run",
+  specName: "service" | "task",
   context: string,
 ): ValidatedSpec<TFn> {
   if (typeof spec !== "object" || spec === null) {

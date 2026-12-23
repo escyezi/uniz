@@ -1,9 +1,8 @@
+import { testPlugin, testExtension } from "../fixtures.ts";
 import { describe, expect, test } from "bun:test";
 import {
   createHost,
-  defineDynamicPlugin,
   defineService,
-  defineStaticPlugin,
   type HostEvent,
   ZeroError,
   type ZeroErrorCode,
@@ -28,8 +27,8 @@ describe("layer1 host shutdown", () => {
     const host = createHost();
 
     await host.boot([
-      defineStaticPlugin("static", (boot) => {
-        boot.provide(bSvc, {
+      testPlugin("static", (boot) => {
+        boot.service(bSvc, {
           deps: { a: aSvc },
           create: (ctx) => {
             ctx.onDispose(async () => {
@@ -41,7 +40,7 @@ describe("layer1 host shutdown", () => {
             return "b";
           },
         });
-        boot.provide(aSvc, {
+        boot.service(aSvc, {
           create: (ctx) => {
             ctx.onDispose(() => {
               events.push("static:a:1");
@@ -49,7 +48,7 @@ describe("layer1 host shutdown", () => {
             return "a";
           },
         });
-        boot.run("run-b", {
+        boot.task("run-b", {
           deps: { b: bSvc },
           execute: (ctx) => {
             ctx.onDispose(() => {
@@ -61,25 +60,30 @@ describe("layer1 host shutdown", () => {
     ]);
 
     host.mount(
-      defineDynamicPlugin("d1", (ctx) => {
+      testExtension("d1", (ctx) => {
         ctx.onDispose(() => events.push("dyn:d1:1"));
         ctx.onDispose(() => events.push("dyn:d1:2"));
       }),
     );
     host.mount(
-      defineDynamicPlugin("d2", (ctx) => {
+      testExtension("d2", (ctx) => {
         ctx.onDispose(() => events.push("dyn:d2:1"));
       }),
     );
 
     const shutdownPromise = host.shutdown();
-    // Phase transitions to shutting_down synchronously before awaiting static dispose.
+    // Phase transitions to shutting_down synchronously before awaiting unit dispose.
     expect(host.phase()).toBe("shutting_down");
     expect(() => host.use(aSvc)).toThrow(ZeroError);
 
     await shutdownPromise;
     expect(host.phase()).toBe("stopped");
-    expect(host.mountedPlugins()).toEqual([]);
+    expect(
+      host
+        .inspect()
+        .plugins.filter((p) => p.mounted)
+        .map((p) => p.pluginId),
+    ).toEqual([]);
     expect(events).toEqual([
       "dyn:d2:1",
       "dyn:d1:2",
@@ -98,8 +102,8 @@ describe("layer1 host shutdown", () => {
     const host = createHost();
 
     await host.boot([
-      defineStaticPlugin("slow", (boot) => {
-        boot.run("slow-run", {
+      testPlugin("slow", (boot) => {
+        boot.task("slow-run", {
           execute: (ctx) => {
             ctx.onDispose(async () => {
               disposeCalls += 1;
@@ -124,11 +128,11 @@ describe("layer1 host shutdown", () => {
     expect(err1.cause).toBe(disposeErr);
     expect(err1.details?.failures).toEqual([
       {
-        stage: "static",
+        stage: "dispose",
         pluginId: "slow",
-        unitKind: "run",
-        runName: "slow-run",
-        unitLabel: 'boot.run "slow-run" (plugin "slow")',
+        unitKind: "task",
+        taskName: "slow-run",
+        unitLabel: 'r.task "slow-run" (plugin "slow")',
         hookIndex: 0,
         error: disposeErr,
       },
@@ -140,7 +144,7 @@ describe("layer1 host shutdown", () => {
     await host.shutdown();
   });
 
-  test("aggregates all dynamic and static dispose errors best-effort and shares in-flight Promise in phase 1", async () => {
+  test("aggregates all dynamic and unit dispose errors best-effort and shares in-flight Promise in phase 1", async () => {
     const dynErr = new Error("dyn fail");
     const staticErr1 = new Error("static sync fail");
     const staticErr2 = new Error("static async fail");
@@ -150,8 +154,8 @@ describe("layer1 host shutdown", () => {
     const host = createHost();
 
     await host.boot([
-      defineStaticPlugin("static", (boot) => {
-        boot.run("static-hooks", {
+      testPlugin("static", (boot) => {
+        boot.task("static-hooks", {
           execute: (ctx) => {
             ctx.onDispose(() => {
               ran.push("static:ok");
@@ -170,7 +174,7 @@ describe("layer1 host shutdown", () => {
     ]);
 
     host.mount(
-      defineDynamicPlugin("d1", (ctx) => {
+      testExtension("d1", (ctx) => {
         ctx.onDispose(() => {
           ran.push("dyn:d1:ok");
         });
@@ -178,12 +182,12 @@ describe("layer1 host shutdown", () => {
       }),
     );
     host.mount(
-      defineDynamicPlugin("d2", (ctx) => {
+      testExtension("d2", (ctx) => {
         ctx.onDispose(() => {
           ran.push("dyn:d2:fail");
           phase1NestedPromise = host.shutdown();
           try {
-            host.mount(defineDynamicPlugin("late", () => {}));
+            host.mount(testExtension("late", () => {}));
           } catch (error) {
             phase1MountCode = (error as ZeroError).code;
           }
@@ -212,37 +216,37 @@ describe("layer1 host shutdown", () => {
     expect(aggregated.cause).toBe(dynErr);
     expect(failures.length).toBe(4);
     expect(failures[0]).toEqual({
-      stage: "dynamic",
+      stage: "unmount",
       pluginId: "d2",
       hookIndex: 0,
       error: dynErr,
     });
-    expect(failures[1]!.stage).toBe("dynamic");
+    expect(failures[1]!.stage).toBe("unmount");
     expect(failures[1]!.pluginId).toBe("d1");
     expect(failures[1]!.hookIndex).toBe(1);
     expect((failures[1]!.error as ZeroError).code).toBe("ASYNC_NOT_SUPPORTED");
     expect(failures[2]).toEqual({
-      stage: "static",
+      stage: "dispose",
       pluginId: "static",
-      unitKind: "run",
-      runName: "static-hooks",
-      unitLabel: 'boot.run "static-hooks" (plugin "static")',
+      unitKind: "task",
+      taskName: "static-hooks",
+      unitLabel: 'r.task "static-hooks" (plugin "static")',
       hookIndex: 2,
       error: staticErr1,
     });
     expect(failures[3]).toEqual({
-      stage: "static",
+      stage: "dispose",
       pluginId: "static",
-      unitKind: "run",
-      runName: "static-hooks",
-      unitLabel: 'boot.run "static-hooks" (plugin "static")',
+      unitKind: "task",
+      taskName: "static-hooks",
+      unitLabel: 'r.task "static-hooks" (plugin "static")',
       hookIndex: 1,
       error: staticErr2,
     });
     expect(Object.isFrozen(aggregated.details?.failures)).toBe(true);
   });
 
-  test("completes cleanly when zero static units exist", async () => {
+  test("completes cleanly when zero boot units exist", async () => {
     const host = createHost();
     await host.boot([]);
     await host.shutdown();
@@ -259,8 +263,8 @@ describe("layer1 host shutdown", () => {
     const host = createHost();
 
     await host.boot([
-      defineStaticPlugin("first-hook", (boot) => {
-        boot.run("first-hook-run", {
+      testPlugin("first-hook", (boot) => {
+        boot.task("first-hook-run", {
           execute: (ctx) => {
             ctx.onDispose(async () => {
               phaseDuringHook = host.phase();
@@ -299,11 +303,11 @@ describe("layer1 host shutdown", () => {
     expect(outerErr.cause).toBe(disposeErr);
     expect(outerErr.details?.failures).toEqual([
       {
-        stage: "static",
+        stage: "dispose",
         pluginId: "first-hook",
-        unitKind: "run",
-        runName: "first-hook-run",
-        unitLabel: 'boot.run "first-hook-run" (plugin "first-hook")',
+        unitKind: "task",
+        taskName: "first-hook-run",
+        unitLabel: 'r.task "first-hook-run" (plugin "first-hook")',
         hookIndex: 0,
         error: disposeErr,
       },
@@ -322,8 +326,8 @@ describe("layer1 host shutdown", () => {
     const host = createHost();
 
     await host.boot([
-      defineStaticPlugin("unprintable-static", (boot) => {
-        boot.run("unprintable-run", {
+      testPlugin("unprintable-static", (boot) => {
+        boot.task("unprintable-run", {
           execute: (ctx) => {
             ctx.onDispose(() => {
               throw throwingToStringErr;
@@ -334,7 +338,7 @@ describe("layer1 host shutdown", () => {
     ]);
 
     host.mount(
-      defineDynamicPlugin("unprintable-dyn", (ctx) => {
+      testExtension("unprintable-dyn", (ctx) => {
         ctx.onDispose(() => {
           throw nullProtoErr;
         });
@@ -345,17 +349,17 @@ describe("layer1 host shutdown", () => {
     expect(err.cause).toBe(nullProtoErr);
     expect(err.details?.failures).toEqual([
       {
-        stage: "dynamic",
+        stage: "unmount",
         pluginId: "unprintable-dyn",
         hookIndex: 0,
         error: nullProtoErr,
       },
       {
-        stage: "static",
+        stage: "dispose",
         pluginId: "unprintable-static",
-        unitKind: "run",
-        runName: "unprintable-run",
-        unitLabel: 'boot.run "unprintable-run" (plugin "unprintable-static")',
+        unitKind: "task",
+        taskName: "unprintable-run",
+        unitLabel: 'r.task "unprintable-run" (plugin "unprintable-static")',
         hookIndex: 0,
         error: throwingToStringErr,
       },
@@ -382,8 +386,8 @@ describe("layer1 host shutdown", () => {
         },
       });
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("u", {
+        testPlugin("core", (boot) => {
+          boot.task("u", {
             execute: (ctx) => {
               ctx.onDispose(() => {
                 disposeCalls += 1;
@@ -442,8 +446,8 @@ describe("layer1 host shutdown", () => {
         },
       });
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("u", {
+        testPlugin("core", (boot) => {
+          boot.task("u", {
             execute: (ctx) => {
               ctx.onStart(async () => {
                 await startGate.promise;
@@ -518,8 +522,8 @@ describe("layer1 host shutdown", () => {
         },
       });
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("u", {
+        testPlugin("core", (boot) => {
+          boot.task("u", {
             execute: (ctx) => {
               ctx.onStart(async () => {
                 await Promise.resolve();
@@ -587,8 +591,8 @@ describe("layer1 host shutdown", () => {
       };
       const reentrantErr = createReentrantError("getter-normal", host, record);
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("u", {
+        testPlugin("core", (boot) => {
+          boot.task("u", {
             execute: (ctx) => {
               ctx.onDispose(() => {
                 throw reentrantErr;
@@ -617,8 +621,8 @@ describe("layer1 host shutdown", () => {
       };
       const reentrantErr = createReentrantError("getter-preempt", host, record);
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("u", {
+        testPlugin("core", (boot) => {
+          boot.task("u", {
             execute: (ctx) => {
               ctx.onStart(async () => {
                 await gate.promise;
@@ -658,8 +662,8 @@ describe("layer1 host shutdown", () => {
         record,
       );
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("u", {
+        testPlugin("core", (boot) => {
+          boot.task("u", {
             execute: (ctx) => {
               ctx.onStart(async () => {
                 await Promise.resolve();

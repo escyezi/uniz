@@ -1,13 +1,12 @@
+import { testPlugin, testExtension } from "../fixtures.ts";
 import { describe, expect, test } from "bun:test";
 import {
-  type BootRegisterContext,
+  type Registrar,
   createDerived,
   createHost,
   createPipeline,
-  defineDynamicPlugin,
   definePipeline,
   defineService,
-  defineStaticPlugin,
   type DisposeScope,
   type MountContext,
   passthrough,
@@ -1015,7 +1014,7 @@ describe("layer2/pipeline dynamic lifecycle, concurrency, snapshots, derived, an
     const hotPipe = definePipeline<string>("gc:hot-pipe");
     const host = createHost();
     await host.boot([
-      defineStaticPlugin("gc:pipe-core", (boot) => {
+      testPlugin("gc:pipe-core", (boot) => {
         hotPipe.attach(boot);
       }),
     ]);
@@ -1032,7 +1031,7 @@ describe("layer2/pipeline dynamic lifecycle, concurrency, snapshots, derived, an
       const cargo = { tag: `hot:${index}`, buf: new Uint8Array(16 * 1024) };
       const mw: PipelineMiddleware<string, string> = (text, next) =>
         next(`${text}:${cargo.tag}`);
-      const plugin = defineDynamicPlugin("gc:hot-mw", (ctx) => {
+      const plugin = testExtension("gc:hot-mw", (ctx) => {
         hotPipe.add(ctx, mw);
       });
       host.mount(plugin);
@@ -1046,7 +1045,7 @@ describe("layer2/pipeline dynamic lifecycle, concurrency, snapshots, derived, an
           trackRef(`derived:${index}`, snap),
         );
       }
-      expect(host.unmount(plugin)).toBe(true);
+      expect(host.unmount(plugin.id)).toBe(true);
     };
 
     for (let i = 0; i < 1000; i++) {
@@ -1212,7 +1211,7 @@ describe("layer2/pipeline validation, destructuring, and single-read defense", (
     sDestruct.dispose();
 
     // definePipeline.attach / add / use validate boot / ctx, read single-shot, and bind `this`.
-    for (const badBoot of [null, undefined, 123, {}, { provide: "nope" }]) {
+    for (const badBoot of [null, undefined, 123, {}, { service: "nope" }]) {
       expect(() => def.attach(badBoot as never)).toThrow(TypeError);
     }
     for (const badCtx of [null, undefined, 123, {}, { use: "nope" }]) {
@@ -1226,7 +1225,7 @@ describe("layer2/pipeline validation, destructuring, and single-read defense", (
     let provideCalled = false;
     const mockBoot = {
       id: "mock-boot",
-      get provide() {
+      get service() {
         provideReads += 1;
         return provideReads === 1
           ? function (this: unknown) {
@@ -1237,7 +1236,7 @@ describe("layer2/pipeline validation, destructuring, and single-read defense", (
       },
     };
     const { attach, add: defAdd, use: defUse } = def;
-    attach(mockBoot as unknown as BootRegisterContext);
+    attach(mockBoot as unknown as Registrar);
     expect(provideReads).toBe(1);
     expect(provideCalled).toBe(true);
 
@@ -1289,7 +1288,7 @@ describe("layer2/pipeline validation, destructuring, and single-read defense", (
 });
 
 describe("layer2/pipeline declarative blueprint with Layer 1 Host", () => {
-  test("integrates single-token attach, static boot.run + dynamic mount, hot swap, passthrough fallback, isolation, and shutdown", async () => {
+  test("integrates single-token attach, boot.task + extension mount, hot swap, passthrough fallback, isolation, and shutdown", async () => {
     const replyPipe = definePipeline<string>("uni:reply-prepare");
     const replyService = defineService<{
       prepare(text: string): Promise<string>;
@@ -1298,15 +1297,15 @@ describe("layer2/pipeline declarative blueprint with Layer 1 Host", () => {
     // Host 1: full static + dynamic lifecycle.
     const host1 = createHost();
     await host1.boot([
-      defineStaticPlugin("core", (boot) => {
+      testPlugin("core", (boot) => {
         replyPipe.attach(boot);
-        boot.provide(replyService, {
+        boot.service(replyService, {
           deps: { pipe: replyPipe.service },
           create: ({ deps: { pipe } }) => ({
             prepare: (text) => pipe.execute(text, passthrough),
           }),
         });
-        boot.run("builtin-trim", {
+        boot.task("builtin-trim", {
           deps: { pipe: replyPipe.service },
           execute: (ctx) => {
             ctx.deps.pipe.add(ctx, (text, next) => next(text.trim()));
@@ -1326,9 +1325,9 @@ describe("layer2/pipeline declarative blueprint with Layer 1 Host", () => {
     const rawPipe1 = host1.use(replyPipe.service);
     expect(await svc1.prepare("  hello  ")).toBe("hello");
 
-    // Dynamic plugin v1 mounts via one-liner replyPipe.add(ctx, mw) and use(ctx).
+    // Extension v1 mounts via one-liner replyPipe.add(ctx, mw) and use(ctx).
     let resolvedViaUse: PipelineView<string, string> | undefined;
-    const dynV1 = defineDynamicPlugin("fmt-v1", (ctx) => {
+    const dynV1 = testExtension("fmt-v1", (ctx) => {
       resolvedViaUse = replyPipe.use(ctx);
       replyPipe.add(ctx, async (text, next) => `[v1:${await next(text)}]`);
     });
@@ -1336,21 +1335,21 @@ describe("layer2/pipeline declarative blueprint with Layer 1 Host", () => {
     expect(resolvedViaUse).toBe(rawPipe1);
     expect(await svc1.prepare("  hello  ")).toBe("[v1:hello]");
 
-    // Hot swap: unmount v1 -> mount v2 without restarting static services.
-    const dynV2 = defineDynamicPlugin("fmt-v2", (ctx) => {
+    // Hot swap: unmount v1 -> mount v2 without restarting services.
+    const dynV2 = testExtension("fmt-v2", (ctx) => {
       replyPipe.add(ctx, async (text, next) => `<v2:${await next(text)}>`);
     });
-    expect(host1.unmount(dynV1)).toBe(true);
+    expect(host1.unmount(dynV1.id)).toBe(true);
     expect(await svc1.prepare("  hello  ")).toBe("hello");
     host1.mount(dynV2);
     expect(await svc1.prepare("  hello  ")).toBe("<v2:hello>");
-    expect(host1.unmount(dynV2)).toBe(true);
+    expect(host1.unmount(dynV2.id)).toBe(true);
     expect(await svc1.prepare("  hello  ")).toBe("hello");
 
     // Host 2 sharing the exact same definePipeline blueprint is completely isolated.
     const host2 = createHost();
     await host2.boot([
-      defineStaticPlugin("core2", (boot) => {
+      testPlugin("core2", (boot) => {
         replyPipe.attach(boot);
       }),
     ]);
@@ -1373,7 +1372,7 @@ describe("layer2/pipeline declarative blueprint with Layer 1 Host", () => {
     const dupHost = createHost();
     const dupErr = await catchRejection(
       dupHost.boot([
-        defineStaticPlugin("dup", (boot) => {
+        testPlugin("dup", (boot) => {
           pipeDef.attach(boot);
           pipeDef.attach(boot);
         }),
@@ -1391,7 +1390,7 @@ describe("layer2/pipeline declarative blueprint with Layer 1 Host", () => {
       let caught: unknown;
       try {
         bareHost.mount(
-          defineDynamicPlugin(`missing-${op}`, (ctx) => {
+          testExtension(`missing-${op}`, (ctx) => {
             if (op === "add") {
               pipeDef.add(ctx, (v, next) => next(v));
             } else {
@@ -1409,15 +1408,15 @@ describe("layer2/pipeline declarative blueprint with Layer 1 Host", () => {
     }
     await bareHost.shutdown();
 
-    // 3. Static boot failure rolls back earlier boot.run middlewares.
+    // 3. Static boot failure rolls back earlier boot.task middlewares.
     const bootFailHost = createHost();
     let capturedPipe: PipelineView<string, string> | undefined;
     const bootFailure = new Error("late static boot boom");
     const caughtBootErr = await catchRejection(
       bootFailHost.boot([
-        defineStaticPlugin("rollback", (boot) => {
+        testPlugin("rollback", (boot) => {
           pipeDef.attach(boot);
-          boot.run("seed", {
+          boot.task("seed", {
             deps: { pipe: pipeDef.service },
             execute: (ctx) => {
               capturedPipe = ctx.deps.pipe;
@@ -1425,7 +1424,7 @@ describe("layer2/pipeline declarative blueprint with Layer 1 Host", () => {
               expect(ctx.deps.pipe.size).toBe(1);
             },
           });
-          boot.run("boom", {
+          boot.task("boom", {
             deps: { pipe: pipeDef.service },
             execute: () => {
               throw bootFailure;
@@ -1437,12 +1436,12 @@ describe("layer2/pipeline declarative blueprint with Layer 1 Host", () => {
     expect(caughtBootErr).toBe(bootFailure);
     expect(capturedPipe?.size).toBe(0);
 
-    // 4. Revoked BootRegisterContext and MountContext throw ZeroError("CONTEXT_REVOKED") with zero pollution,
+    // 4. Revoked Registrar and MountContext throw ZeroError("CONTEXT_REVOKED") with zero pollution,
     // and failed mount / mountAll rolls back middlewares cleanly.
     const host = createHost();
-    let revokedBoot!: BootRegisterContext;
+    let revokedBoot!: Registrar;
     await host.boot([
-      defineStaticPlugin("host-core", (boot) => {
+      testPlugin("host-core", (boot) => {
         revokedBoot = boot;
         pipeDef.attach(boot);
       }),
@@ -1461,7 +1460,7 @@ describe("layer2/pipeline declarative blueprint with Layer 1 Host", () => {
 
     const pipe = host.use(pipeDef.service);
     let revokedMount!: MountContext;
-    const okPlugin = defineDynamicPlugin("ok-dyn", (ctx) => {
+    const okPlugin = testExtension("ok-dyn", (ctx) => {
       revokedMount = ctx;
       pipeDef.add(ctx, (v, next) => next(`${v}+ok`));
     });
@@ -1486,13 +1485,13 @@ describe("layer2/pipeline declarative blueprint with Layer 1 Host", () => {
     }
     expect(pipe.size).toBe(1);
 
-    // Invalid middleware passed to definePipeline.add() during dynamic mount throws TypeError with zero pollution.
+    // Invalid middleware passed to definePipeline.add() during extension mount throws TypeError with zero pollution.
     const sizeBeforeBadMw = pipe.size;
     const verBeforeBadMw = pipe.version;
     for (const badMw of [undefined, null, 123, "fn", {}]) {
       expect(() =>
         host.mount(
-          defineDynamicPlugin("bad-mw", (ctx) => {
+          testExtension("bad-mw", (ctx) => {
             pipeDef.add(ctx, badMw as never);
           }),
         ),
@@ -1502,7 +1501,7 @@ describe("layer2/pipeline declarative blueprint with Layer 1 Host", () => {
     expect(pipe.version).toBe(verBeforeBadMw);
 
     // Failed single mount rolls back its earlier middleware.
-    const badSingle = defineDynamicPlugin("bad-single", (ctx) => {
+    const badSingle = testExtension("bad-single", (ctx) => {
       pipeDef.add(ctx, (v, next) => next(`${v}+bad`));
       throw new Error("mount failed");
     });
@@ -1510,10 +1509,10 @@ describe("layer2/pipeline declarative blueprint with Layer 1 Host", () => {
     expect(pipe.size).toBe(1);
 
     // Failed mountAll rolls back middlewares from earlier plugins in the batch.
-    const batch1 = defineDynamicPlugin("batch-1", (ctx) => {
+    const batch1 = testExtension("batch-1", (ctx) => {
       pipeDef.add(ctx, (v, next) => next(`${v}+b1`));
     });
-    const batch2 = defineDynamicPlugin("batch-2", (ctx) => {
+    const batch2 = testExtension("batch-2", (ctx) => {
       pipeDef.add(ctx, (v, next) => next(`${v}+b2`));
       throw new Error("batch failed");
     });

@@ -8,7 +8,7 @@ export interface AnyServiceDefinition {
 
 /**
  * Typed singleton service definition addressed by object reference at runtime
- * (provided by at most one static plugin during boot, with the service registry frozen after boot).
+ * (provided by at most one plugin during boot, with bindings frozen before extensions mount).
  * `id` is validated for non-empty uniqueness at boot for diagnostics; `T` is enforced at compile time via a phantom field.
  */
 export interface ServiceDefinition<T> extends AnyServiceDefinition {
@@ -20,8 +20,8 @@ export type ServiceImplementation<SD> =
   SD extends ServiceDefinition<infer T> ? T : never;
 
 /**
- * Defines a static singleton service addressed by object reference at runtime
- * (provided by at most one static plugin during boot, with the service registry frozen after boot).
+ * Defines a singleton service addressed by object reference at runtime
+ * (provided by at most one plugin during boot, with bindings frozen before extensions mount).
  * Each call produces a distinct frozen token; `id` is used for uniqueness validation and diagnostics.
  */
 export function defineService<T>(id: string): ServiceDefinition<T> {

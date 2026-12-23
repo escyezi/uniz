@@ -27,8 +27,8 @@
 ### 明确跳过（性价比偏低，保持现状）
 
 - **保留 [planner.ts](../../../packages/zero/src/layer1/planner.ts) 的唯一性校验**：`planStaticBoot` 为缺依赖诊断本就需构建 `providerByRef` 与 `providerById`，删重检仅省 ~25 行却破坏其独立单测契约。
-- **保留 [static_runtime.ts](../../../packages/zero/src/layer1/static_runtime.ts) 的两段外层逆序循环**：`runStaticDisposeEntries` 与 `stop` 各约 20 行，内层已通过 `runAsyncUnitHooks` 复用；外层涉及不同 `HostEvent` 判别联合类型，强行合并反增回调或断言复杂度。
-- **保留 [dynamic_runtime.ts](../../../packages/zero/src/layer1/dynamic_runtime.ts) 的内部 `busy` 守卫**：约 15 行代码，保留其作为独立可单测子模块的防重入契约。
+- **保留 [static_runtime.ts](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/src/layer1/static_runtime.ts) 的两段外层逆序循环**：`runStaticDisposeEntries` 与 `stop` 各约 20 行，内层已通过 `runAsyncUnitHooks` 复用；外层涉及不同 `HostEvent` 判别联合类型，强行合并反增回调或断言复杂度。
+- **保留 [dynamic_runtime.ts](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/src/layer1/dynamic_runtime.ts) 的内部 `busy` 守卫**：约 15 行代码，保留其作为独立可单测子模块的防重入契约。
 
 ---
 
@@ -87,7 +87,7 @@ flowchart LR
 | `start_cancellation.ts`（新增） | 单次启动的 `AbortSignal.any` 桥接、解绑、停机抢占中断与 `START_ABORTED` 归因/防自引用 |
 | [errors.ts](../../../packages/zero/src/layer1/errors.ts) | `ZeroError` 体系、清理聚合与统一的 `createDuplicateServiceError` 工厂 |
 | [scope.ts](../../../packages/zero/src/layer1/scope.ts) | 注册收集（轻量 `pluginId` 索引）、可撤销上下文（统一置空内部槽位）与钩子执行 |
-| [static_runtime.ts](../../../packages/zero/src/layer1/static_runtime.ts) | 静态单元装配、启停与释放（移除冗余 `"halting"` 态，由 `enteredStopEntries` 精确表达停机范围） |
+| [static_runtime.ts](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/src/layer1/static_runtime.ts) | 静态单元装配、启停与释放（移除冗余 `"halting"` 态，由 `enteredStopEntries` 精确表达停机范围） |
 
 ---
 
@@ -245,9 +245,9 @@ interface ActiveStartSession {
 - [x] 在 [gc_leak_test.ts](../../../packages/zero/test/verification/gc/gc_leak_test.ts)（或 `scope_test.ts`）补充回归断言，验证滞留已撤销 `BootRegisterContext`（注册失败后）与 `MountContext`（卸载后）不钉住闭包对象。
 
 #### 3.3 合并 `StaticRuntimePhase` 中的 `"halting"`
-- [x] 在 [static_runtime.ts](../../../packages/zero/src/layer1/static_runtime.ts) 中将 `StaticRuntimePhase` 从 10 态精简为 9 态，移除 `"halting"`：`start()` 失败或中止时与成功路径一样切至 `"running"`（表示「已进入启动阶段、可按 `enteredStopEntries` 执行 `stop()` 与 `dispose()`，且拒绝二次 `start()`」）。
+- [x] 在 [static_runtime.ts](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/src/layer1/static_runtime.ts) 中将 `StaticRuntimePhase` 从 10 态精简为 9 态，移除 `"halting"`：`start()` 失败或中止时与成功路径一样切至 `"running"`（表示「已进入启动阶段、可按 `enteredStopEntries` 执行 `stop()` 与 `dispose()`，且拒绝二次 `start()`」）。
 - [x] 精简 [host.ts](../../../packages/zero/src/layer1/host.ts#L234) 与 `static_runtime.ts` 中对 `=== "running" || === "halting"` 的双重判断。
-- [x] 更新 [static_runtime_test.ts](../../../packages/zero/test/layer1/static_runtime_test.ts#L550-L595) 中对 `"halting"` 内部态名称的断言为 `"running"`，保留失败后拒二次 `start()`、仅对已进入单元执行 `stop()` 再 `dispose()` 的全部行为断言。
+- [x] 更新 [static_runtime_test.ts](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/test/layer1/static_runtime_test.ts#L550-L595) 中对 `"halting"` 内部态名称的断言为 `"running"`，保留失败后拒二次 `start()`、仅对已进入单元执行 `stop()` 再 `dispose()` 的全部行为断言。
 
 **批次 3 验收**：三处 `DUPLICATE_SERVICE` 构造统一、撤销上下文无残留闭包引用、`StaticRuntimePhase` 精简为 9 态，全量检查通过。
 

@@ -8,6 +8,7 @@
 ## Technology
 
 - Use Bun to install dependencies, run scripts, and execute tests (`bun run test` runs workspace tests; `bun run lint` runs formatting, per-package type-checking, Sheriff architecture verification, oxlint, and Knip dead-code checking).
+- Run Zero's [standalone smoke test](packages/zero/test/verification/gc/PLAN.md) on Bun and Node.js. Zero has no compatibility requirements for other runtimes.
 - Dependency preference order: Web standard APIs -> Node-compatible APIs -> Bun-specific APIs at runtime boundaries -> small, straightforward utility functions implemented locally -> stable third-party libraries for non-trivial functionality.
 
 ## Code conventions

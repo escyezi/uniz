@@ -1,10 +1,6 @@
+import { testPlugin, testExtension } from "../fixtures.ts";
 import { describe, expect, test } from "bun:test";
-import {
-  createHost,
-  defineDynamicPlugin,
-  defineStaticPlugin,
-  type HostEvent,
-} from "../../src/index.ts";
+import { createHost, type HostEvent } from "../../src/index.ts";
 import {
   createDeferred,
   expectRejectCode,
@@ -12,14 +8,14 @@ import {
 } from "./test_helpers.ts";
 
 describe("layer1 host start external options.signal abort", () => {
-  test("rolls back dynamic and static units on pre-aborted signal with 0 lifecycle units", async () => {
+  test("rolls back dynamic and boot units on pre-aborted signal with 0 lifecycle units", async () => {
     await withUnhandledRejectionGuard(async () => {
       const preReason = new Error("already timed out");
       const preHost = createHost();
       const preLog: string[] = [];
       await preHost.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("res", {
+        testPlugin("core", (boot) => {
+          boot.task("res", {
             execute: (ctx) => {
               ctx.onDispose(() => {
                 preLog.push("dispose");
@@ -29,7 +25,7 @@ describe("layer1 host start external options.signal abort", () => {
         }),
       ]);
       preHost.mount(
-        defineDynamicPlugin("d", (ctx) => {
+        testExtension("d", (ctx) => {
           ctx.onDispose(() => {
             preLog.push("unmount");
           });
@@ -51,15 +47,15 @@ describe("layer1 host start external options.signal abort", () => {
       const preUnitsHost = createHost();
       const preUnitsLog: string[] = [];
       await preUnitsHost.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("u1", {
+        testPlugin("core", (boot) => {
+          boot.task("u1", {
             execute: (ctx) => {
               ctx.onStop(() => {
                 preUnitsLog.push("stop:u1");
               });
             },
           });
-          boot.run("u2", {
+          boot.task("u2", {
             execute: (ctx) => {
               ctx.onStart(() => {
                 preUnitsLog.push("start:u2");
@@ -87,8 +83,8 @@ describe("layer1 host start external options.signal abort", () => {
       let rollbackStopSignalAborted: boolean | undefined;
       const host = createHost({ onEvent: (e) => events.push(e) });
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("multi", {
+        testPlugin("core", (boot) => {
+          boot.task("multi", {
             execute: (ctx) => {
               ctx.onStart(async () => {
                 await gate.promise;
@@ -111,14 +107,14 @@ describe("layer1 host start external options.signal abort", () => {
       expect(err.details).toEqual({ reason: "signal" });
       expect(err.cause).toBe(abortReason);
       expect(rollbackStopSignalAborted).toBe(false);
-      const unitEnd = events.find((e) => e.type === "static:start:end");
+      const unitEnd = events.find((e) => e.type === "start:unit:end");
       expect(unitEnd).toEqual({
-        type: "static:start:end",
+        type: "start:unit:end",
         unit: {
-          kind: "run",
+          kind: "task",
           pluginId: "core",
-          runName: "multi",
-          label: 'boot.run "multi" (plugin "core")',
+          taskName: "multi",
+          label: 'r.task "multi" (plugin "core")',
         },
         ok: false,
         error: err,
@@ -126,15 +122,15 @@ describe("layer1 host start external options.signal abort", () => {
     });
   });
 
-  test("emits static:start:end ok=true then rolls back when abort occurs during last hook that resolves", async () => {
+  test("emits start:unit:end ok=true then rolls back when abort occurs during last hook that resolves", async () => {
     await withUnhandledRejectionGuard(async () => {
       const ac = new AbortController();
       const gate = createDeferred();
       const events: HostEvent[] = [];
       const host = createHost({ onEvent: (e) => events.push(e) });
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("last", {
+        testPlugin("core", (boot) => {
+          boot.task("last", {
             execute: (ctx) => {
               ctx.onStart(async () => {
                 await gate.promise;
@@ -149,8 +145,8 @@ describe("layer1 host start external options.signal abort", () => {
       const err = await expectRejectCode(startP, "START_ABORTED");
       expect(err.details).toEqual({ reason: "signal" });
       expect(err.cause).toBe("last-timeout");
-      const unitEnd = events.find((e) => e.type === "static:start:end");
-      expect(unitEnd?.type === "static:start:end" && unitEnd.ok).toBe(true);
+      const unitEnd = events.find((e) => e.type === "start:unit:end");
+      expect(unitEnd?.type === "start:unit:end" && unitEnd.ok).toBe(true);
     });
   });
 
@@ -160,8 +156,8 @@ describe("layer1 host start external options.signal abort", () => {
       const host = createHost();
       const reason = new Error("abort-3");
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("throw-abort", {
+        testPlugin("core", (boot) => {
+          boot.task("throw-abort", {
             execute: (ctx) => {
               ctx.onStart(async (sig) => {
                 await new Promise<void>((resolve) => {
@@ -189,8 +185,8 @@ describe("layer1 host start external options.signal abort", () => {
       const host = createHost();
       const distinctHookErr = new Error("distinct hook error");
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("throw-distinct", {
+        testPlugin("core", (boot) => {
+          boot.task("throw-distinct", {
             execute: (ctx) => {
               ctx.onStart(async (sig) => {
                 await new Promise<void>((resolve) => {
@@ -220,8 +216,8 @@ describe("layer1 host start external options.signal abort", () => {
       const dbErr = new Error("real db connection refused");
       const host = createHost();
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("db", {
+        testPlugin("core", (boot) => {
+          boot.task("db", {
             execute: (ctx) => {
               ctx.onStart(() => {
                 throw dbErr;
@@ -253,8 +249,8 @@ describe("layer1 host start external options.signal abort", () => {
       const lateAbortReason = new Error("microtask-gap signal abort");
       const host = createHost({ onEvent: (e) => events.push(e) });
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("passive-drain", {
+        testPlugin("core", (boot) => {
+          boot.task("passive-drain", {
             execute: (ctx) => {
               ctx.onStop((sig) => {
                 expect(sig.aborted).toBe(false);
@@ -290,7 +286,7 @@ describe("layer1 host start external options.signal abort", () => {
       const hostEmpty = createHost({
         onEvent(event) {
           eventsEmpty.push(event);
-          // Queue microtask from start:start so it runs after staticRuntime.start() resolves
+          // Queue microtask from start:start so it runs after unitRuntime.start() resolves
           // and immediately before host.start() commits "running".
           if (event.type === "start:start") {
             queueMicrotask(() => {
@@ -333,8 +329,8 @@ describe("layer1 host start external options.signal abort", () => {
         onEvent(event) {
           eventsUnits.push(event);
           // Queue microtask right after the final unit succeeds so it lands between
-          // staticRuntime.start() resolution and phase transition to "running".
-          if (event.type === "static:start:end" && event.ok) {
+          // unitRuntime.start() resolution and phase transition to "running".
+          if (event.type === "start:unit:end" && event.ok) {
             queueMicrotask(() => {
               phaseAtAbortUnits = hostUnits.phase();
               acUnits.abort(reasonUnits);
@@ -343,8 +339,8 @@ describe("layer1 host start external options.signal abort", () => {
         },
       });
       await hostUnits.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("passive", {
+        testPlugin("core", (boot) => {
+          boot.task("passive", {
             execute: (ctx) => {
               ctx.onStop((sig) => {
                 expect(sig.aborted).toBe(false);
@@ -355,7 +351,7 @@ describe("layer1 host start external options.signal abort", () => {
               });
             },
           });
-          boot.run("active", {
+          boot.task("active", {
             execute: (ctx) => {
               ctx.onStart(() => {
                 logUnits.push("start:active");
@@ -372,7 +368,7 @@ describe("layer1 host start external options.signal abort", () => {
         }),
       ]);
       hostUnits.mount(
-        defineDynamicPlugin("dyn", (ctx) => {
+        testExtension("dyn", (ctx) => {
           ctx.onDispose(() => {
             logUnits.push("unmount:dyn");
           });
@@ -401,7 +397,7 @@ describe("layer1 host start external options.signal abort", () => {
       ).toBe(false);
       expect(
         eventsUnits
-          .filter((e) => e.type === "static:stop:start")
+          .filter((e) => e.type === "stop:unit:start")
           .every((e) => e.reason === "rollback"),
       ).toBe(true);
       const startEndUnits = eventsUnits.at(-1);
@@ -421,8 +417,8 @@ describe("layer1 host start external options.signal abort", () => {
       const log: string[] = [];
       const host = createHost();
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("passive", {
+        testPlugin("core", (boot) => {
+          boot.task("passive", {
             execute: (ctx) => {
               ctx.onStop((sig) => {
                 expect(sig.aborted).toBe(false);
@@ -433,12 +429,12 @@ describe("layer1 host start external options.signal abort", () => {
               });
             },
           });
-          boot.run("async-unit", {
+          boot.task("async-unit", {
             execute: (ctx) => {
               ctx.onStart(() => {
                 log.push("start:begin");
                 // Return the deferred Promise directly so hookGate.resolve() resumes
-                // staticRuntime.start() on microtask 1 without an extra async-wrapper hop.
+                // unitRuntime.start() on microtask 1 without an extra async-wrapper hop.
                 return hookGate.promise;
               });
               ctx.onStop((sig) => {
@@ -453,7 +449,7 @@ describe("layer1 host start external options.signal abort", () => {
         }),
       ]);
       host.mount(
-        defineDynamicPlugin("dyn", (ctx) => {
+        testExtension("dyn", (ctx) => {
           ctx.onDispose(() => {
             log.push("unmount:dyn");
           });
@@ -462,7 +458,7 @@ describe("layer1 host start external options.signal abort", () => {
 
       const startP = host.start({ signal: ac.signal });
       let phaseAtAbort: string | undefined;
-      // Microtask 1 finishes staticRuntime.start() with { ok: true }; caller's microtask 2
+      // Microtask 1 finishes unitRuntime.start() with { ok: true }; caller's microtask 2
       // then aborts before host.start() commits "running" on microtask 3, hitting finalizeBeforeCommit(true).
       hookGate.resolve();
       queueMicrotask(() => {
@@ -539,8 +535,8 @@ describe("layer1 host start external options.signal abort", () => {
         },
       });
       await hostAfterRunning.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("u", {
+        testPlugin("core", (boot) => {
+          boot.task("u", {
             execute: (ctx) => {
               ctx.onStart((sig) => {
                 capturedHookSignal = sig;
@@ -568,8 +564,8 @@ describe("layer1 host start external options.signal abort", () => {
       let hookSignal: AbortSignal | undefined;
       const host = createHost();
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("ingress", {
+        testPlugin("core", (boot) => {
+          boot.task("ingress", {
             execute: (ctx) => {
               ctx.onStart((signal) => {
                 hookSignal = signal;
@@ -606,8 +602,8 @@ describe("layer1 host start external options.signal abort", () => {
       let hookSignal: AbortSignal | undefined;
       const host = createHost();
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("ingress", {
+        testPlugin("core", (boot) => {
+          boot.task("ingress", {
             execute: (ctx) => {
               ctx.onStart(async (signal) => {
                 hookSignal = signal;
@@ -637,8 +633,8 @@ describe("layer1 host start external options.signal abort", () => {
       let hookWoken = false;
       const host = createHost();
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("ingress", {
+        testPlugin("core", (boot) => {
+          boot.task("ingress", {
             execute: (ctx) => {
               ctx.onStart((signal) => {
                 hookSignal = signal;
@@ -673,25 +669,25 @@ describe("layer1 host start external options.signal abort", () => {
     });
   });
 
-  test("skips first onStart hook and emits matching failed static:start:end when static:start:start observer aborts synchronously", async () => {
+  test("skips first onStart hook and emits matching failed start:unit:end when start:unit:start observer aborts synchronously", async () => {
     await withUnhandledRejectionGuard(async () => {
       const ac = new AbortController();
-      const abortReason = new Error("cancelled in static:start:start observer");
+      const abortReason = new Error("cancelled in start:unit:start observer");
       const events: HostEvent[] = [];
       const log: string[] = [];
 
       const host = createHost({
         onEvent(event) {
           events.push(event);
-          if (event.type === "static:start:start") {
+          if (event.type === "start:unit:start") {
             ac.abort(abortReason);
           }
         },
       });
 
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("ingress", {
+        testPlugin("core", (boot) => {
+          boot.task("ingress", {
             execute: (ctx) => {
               ctx.onStart(() => {
                 log.push("start:ingress:0");
@@ -708,7 +704,7 @@ describe("layer1 host start external options.signal abort", () => {
               });
             },
           });
-          boot.run("worker", {
+          boot.task("worker", {
             execute: (ctx) => {
               ctx.onStart(() => {
                 log.push("start:worker");
@@ -731,25 +727,25 @@ describe("layer1 host start external options.signal abort", () => {
       expect(log).toEqual(["stop:ingress", "dispose:ingress"]);
 
       const startUnitStarts = events.filter(
-        (e) => e.type === "static:start:start",
+        (e) => e.type === "start:unit:start",
       );
-      const startUnitEnds = events.filter((e) => e.type === "static:start:end");
+      const startUnitEnds = events.filter((e) => e.type === "start:unit:end");
       expect(startUnitStarts.length).toBe(1);
       expect(startUnitEnds.length).toBe(1);
 
       const unitEnd = startUnitEnds[0]!;
       expect(unitEnd).toEqual({
-        type: "static:start:end",
+        type: "start:unit:end",
         unit: {
-          kind: "run",
+          kind: "task",
           pluginId: "core",
-          runName: "ingress",
-          label: 'boot.run "ingress" (plugin "core")',
+          taskName: "ingress",
+          label: 'r.task "ingress" (plugin "core")',
         },
         ok: false,
         error: err,
       });
-      if (unitEnd.type === "static:start:end" && !unitEnd.ok) {
+      if (unitEnd.type === "start:unit:end" && !unitEnd.ok) {
         expect(unitEnd.error).toBe(err);
       }
 

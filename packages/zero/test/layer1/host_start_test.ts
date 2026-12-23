@@ -1,13 +1,12 @@
+import { testPlugin, testExtension } from "../fixtures.ts";
 import { describe, expect, test } from "bun:test";
 import {
   type BootContext,
   createHost,
-  defineDynamicPlugin,
   defineEventBus,
   defineKeyedRegistry,
   definePipeline,
   defineService,
-  defineStaticPlugin,
   type HostEvent,
   type HostShutdownOptions,
   type HostStartOptions,
@@ -44,8 +43,8 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
       };
 
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.provide(dbSvc, {
+        testPlugin("core", (boot) => {
+          boot.service(dbSvc, {
             create: (ctx) => {
               log.push("boot:db");
               ctx.onDispose(() => {
@@ -54,7 +53,7 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
               return "db";
             },
           });
-          boot.provide(platformSvc, {
+          boot.service(platformSvc, {
             deps: { db: dbSvc },
             create: (ctx) => {
               log.push("boot:platform");
@@ -69,7 +68,7 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
             },
           });
           // Passive drain unit: no onStart, only onStop.
-          boot.provide(passiveReaderSvc, {
+          boot.service(passiveReaderSvc, {
             deps: { platform: platformSvc },
             create: (ctx) => {
               log.push("boot:reader");
@@ -81,7 +80,7 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
               return "reader";
             },
           });
-          boot.provide(ingressSvc, {
+          boot.service(ingressSvc, {
             deps: { platform: platformSvc, reader: passiveReaderSvc },
             create: (ctx) => {
               log.push("boot:ingress");
@@ -99,8 +98,13 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
                 log.push("stop:ingress:0");
               });
               ctx.onStop(() => {
-                // Dynamic plugins are still alive during onStop!
-                expect(host.mountedPlugins().length).toBe(2);
+                // Extensions are still alive during onStop!
+                expect(
+                  host
+                    .inspect()
+                    .plugins.filter((p) => p.mounted)
+                    .map((p) => p.pluginId).length,
+                ).toBe(2);
                 log.push("stop:ingress:1");
               });
               ctx.onDispose(() => {
@@ -114,8 +118,8 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
 
       expect(host.phase()).toBe("booted");
 
-      // Mount initial dynamic plugin before start().
-      const dyn1 = defineDynamicPlugin("dyn-1", (ctx) => {
+      // Mount initial extension before start().
+      const dyn1 = testExtension("dyn-1", (ctx) => {
         log.push("mount:dyn-1");
         ctx.onDispose(() => {
           log.push("unmount:dyn-1");
@@ -126,8 +130,8 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
       await host.start();
       expect(host.phase()).toBe("running");
 
-      // Mount another dynamic plugin while running.
-      const dyn2 = defineDynamicPlugin("dyn-2", (ctx) => {
+      // Mount another extension while running.
+      const dyn2 = testExtension("dyn-2", (ctx) => {
         log.push("mount:dyn-2");
         ctx.onDispose(() => {
           log.push("unmount:dyn-2");
@@ -171,7 +175,7 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
       // start:start strictly counts units with startHooks > 0 (platform + ingress = 2, excluding passive reader).
       const startStart = events.find((e) => e.type === "start:start");
       expect(startStart).toEqual({ type: "start:start", unitCount: 2 });
-      expect(events.filter((e) => e.type === "static:start:start").length).toBe(
+      expect(events.filter((e) => e.type === "start:unit:start").length).toBe(
         2,
       );
 
@@ -180,9 +184,9 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
       expect(shutdownStart).toEqual({
         type: "shutdown:start",
         fromPhase: "running",
-        staticStopUnitCount: 3,
-        dynamicCount: 2,
-        staticDisposeUnitCount: 3,
+        stopUnitCount: 3,
+        mountCount: 2,
+        disposeUnitCount: 3,
       });
     });
 
@@ -190,8 +194,8 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
       const log: string[] = [];
       const host = createHost();
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("svc", {
+        testPlugin("core", (boot) => {
+          boot.task("svc", {
             execute: (ctx) => {
               ctx.onStart(() => {
                 log.push("start");
@@ -207,7 +211,7 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
         }),
       ]);
       host.mount(
-        defineDynamicPlugin("dyn", (ctx) => {
+        testExtension("dyn", (ctx) => {
           ctx.onDispose(() => {
             log.push("unmount");
           });
@@ -223,8 +227,8 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
       const boom = new Error("boot fail");
       await expect(
         host.boot([
-          defineStaticPlugin("core", (boot) => {
-            boot.run("first", {
+          testPlugin("core", (boot) => {
+            boot.task("first", {
               execute: (ctx) => {
                 ctx.onStart(() => {
                   bootRbLog.push("start");
@@ -237,7 +241,7 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
                 });
               },
             });
-            boot.run("fail", {
+            boot.task("fail", {
               execute: () => {
                 throw boom;
               },
@@ -253,8 +257,8 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
       let leakedCtx!: BootContext;
       const host = createHost();
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("check", {
+        testPlugin("core", (boot) => {
+          boot.task("check", {
             execute: (ctx) => {
               leakedCtx = ctx;
               expectZeroError(
@@ -279,8 +283,8 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
       const log: string[] = [];
       const host = createHost();
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("u1", {
+        testPlugin("core", (boot) => {
+          boot.task("u1", {
             execute: (ctx) => {
               ctx.onStop(() => {
                 log.push("stop:u1");
@@ -290,7 +294,7 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
               });
             },
           });
-          boot.run("u2", {
+          boot.task("u2", {
             execute: (ctx) => {
               ctx.onStop(() => {
                 log.push("stop:u2:0");
@@ -306,7 +310,7 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
         }),
       ]);
       host.mount(
-        defineDynamicPlugin("dyn", (ctx) => {
+        testExtension("dyn", (ctx) => {
           ctx.onDispose(() => {
             log.push("unmount:dyn");
           });
@@ -322,10 +326,10 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
         "dispose:u1",
       ]);
       expect(err.message).toContain(
-        'boot.run "u2" (plugin "core") onStop[1]: stop async boom',
+        'r.task "u2" (plugin "core") onStop[1]: stop async boom',
       );
       expect(err.message).toContain(
-        'boot.run "u2" (plugin "core") onStop[0]: [unprintable error]',
+        'r.task "u2" (plugin "core") onStop[0]: [unprintable error]',
       );
       expect(err.details?.failures.length).toBe(2);
       expect(err.details?.failures[0]!.stage).toBe("stop");
@@ -385,8 +389,8 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
       const svc = defineService<string>("core:svc");
       const hBooted = createHost();
       await hBooted.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.provide(svc, { create: () => "ok" });
+        testPlugin("core", (boot) => {
+          boot.service(svc, { create: () => "ok" });
         }),
       ]);
       for (const bad of [
@@ -423,7 +427,7 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
               "REENTRANT_OPERATION",
             );
             expectZeroError(
-              () => hBooted.mount(defineDynamicPlugin("d", () => {})),
+              () => hBooted.mount(testExtension("d", () => {})),
               "REENTRANT_OPERATION",
             );
             // Read-only use() remains allowed.
@@ -442,8 +446,8 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
       const hStarting = createHost();
       const startGate = createDeferred();
       await hStarting.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.provide(svc, {
+        testPlugin("core", (boot) => {
+          boot.service(svc, {
             create: (ctx) => {
               ctx.onStart(async () => {
                 await startGate.promise;
@@ -495,8 +499,8 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
       const alreadyAborted = AbortSignal.abort("fast-shutdown");
 
       await hAbortedStop.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("svc", {
+        testPlugin("core", (boot) => {
+          boot.task("svc", {
             execute: (ctx) => {
               ctx.onStop(async (sig) => {
                 expect(sig).toBe(alreadyAborted);
@@ -512,7 +516,7 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
         }),
       ]);
       hAbortedStop.mount(
-        defineDynamicPlugin("dyn", (ctx) => {
+        testExtension("dyn", (ctx) => {
           ctx.onDispose(() => {
             abortedStopLog.push("unmount");
           });
@@ -589,12 +593,12 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
       const host = createHost();
 
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
+        testPlugin("core", (boot) => {
           commands.attach(boot);
           replyPipe.attach(boot);
           bus.attach(boot);
 
-          boot.run("static-registrations", {
+          boot.task("static-registrations", {
             deps: {
               cmds: commands.service,
               pipe: replyPipe.service,
@@ -611,7 +615,7 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
             },
           });
 
-          boot.provide(ingressSvc, {
+          boot.service(ingressSvc, {
             deps: {
               cmds: commands.service,
               pipe: replyPipe.service,
@@ -637,7 +641,7 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
                 audit.push(`drained:${piped}`);
               });
               ctx.onDispose(() => {
-                // By onDispose, dynamic plugins are already unmounted!
+                // By onDispose, extensions are already unmounted!
                 audit.push(
                   `disposed:hasPing=${cmds.has("ping")}:hasStatus=${cmds.has("status")}`,
                 );
@@ -649,7 +653,7 @@ describe("layer1 host native application lifecycle (onStart / onStop / host.star
       ]);
 
       host.mount(
-        defineDynamicPlugin("dyn-feature", (ctx) => {
+        testExtension("dyn-feature", (ctx) => {
           commands.register(ctx, "ping", () => "pong");
           replyPipe.add(ctx, async (text, next) => `dyn(${await next(text)})`);
           bus.on(ctx, "drained", (msg) => {

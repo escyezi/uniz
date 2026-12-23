@@ -42,12 +42,12 @@ describe("layer1 errors", () => {
     // Failures inside details are deeply copied and frozen.
     const root = new Error("root");
     const firstFailure: {
-      stage: "dynamic";
+      stage: "unmount";
       pluginId: string;
       hookIndex: number;
       error: unknown;
     } = {
-      stage: "dynamic",
+      stage: "unmount",
       pluginId: "dyn",
       hookIndex: 1,
       error: new Error("d1"),
@@ -56,7 +56,7 @@ describe("layer1 errors", () => {
       {
         stage: "stop",
         pluginId: "core",
-        unitKind: "provide",
+        unitKind: "service",
         serviceId: "core:http",
         unitLabel: 'service "core:http" (plugin "core")',
         hookIndex: 2,
@@ -64,11 +64,11 @@ describe("layer1 errors", () => {
       },
       firstFailure,
       {
-        stage: "static",
+        stage: "dispose",
         pluginId: "core",
-        unitKind: "run",
-        runName: "seed",
-        unitLabel: 'boot.run "seed" (plugin "core")',
+        unitKind: "task",
+        taskName: "seed",
+        unitLabel: 'r.task "seed" (plugin "core")',
         hookIndex: 0,
         error: "d2",
       },
@@ -83,7 +83,7 @@ describe("layer1 errors", () => {
     );
     firstFailure.pluginId = "tampered";
     rawFailures.push({
-      stage: "dynamic",
+      stage: "unmount",
       pluginId: "late",
       hookIndex: 0,
       error: "tamper",
@@ -97,24 +97,24 @@ describe("layer1 errors", () => {
         {
           stage: "stop",
           pluginId: "core",
-          unitKind: "provide",
+          unitKind: "service",
           serviceId: "core:http",
           unitLabel: 'service "core:http" (plugin "core")',
           hookIndex: 2,
           error: "stop-fail",
         },
         {
-          stage: "dynamic",
+          stage: "unmount",
           pluginId: "dyn",
           hookIndex: 1,
           error: firstFailure.error,
         },
         {
-          stage: "static",
+          stage: "dispose",
           pluginId: "core",
-          unitKind: "run",
-          runName: "seed",
-          unitLabel: 'boot.run "seed" (plugin "core")',
+          unitKind: "task",
+          taskName: "seed",
+          unitLabel: 'r.task "seed" (plugin "core")',
           hookIndex: 0,
           error: "d2",
         },
@@ -195,28 +195,28 @@ describe("layer1 errors", () => {
 
     expect(
       formatDisposeFailure({
-        stage: "dynamic",
+        stage: "unmount",
         pluginId: "greeter",
         hookIndex: 2,
         error: new Error("boom"),
       }),
-    ).toBe('dynamic plugin "greeter" hook[2]: boom');
+    ).toBe('extension "greeter" hook[2]: boom');
     expect(
       formatDisposeFailure({
         stage: "stop",
         pluginId: "core",
-        unitKind: "run",
-        runName: "worker",
-        unitLabel: 'boot.run "worker" (plugin "core")',
+        unitKind: "task",
+        taskName: "worker",
+        unitLabel: 'r.task "worker" (plugin "core")',
         hookIndex: 1,
         error: nullProto,
       }),
-    ).toBe('boot.run "worker" (plugin "core") onStop[1]: [unprintable error]');
+    ).toBe('r.task "worker" (plugin "core") onStop[1]: [unprintable error]');
     expect(
       formatDisposeFailure({
-        stage: "static",
+        stage: "dispose",
         pluginId: "core",
-        unitKind: "provide",
+        unitKind: "service",
         serviceId: "core:db",
         unitLabel: 'service "core:db" (plugin "core")',
         hookIndex: 0,
@@ -282,22 +282,22 @@ describe("layer1 errors", () => {
     const err1 = new Error("first fail");
     const unprintable = Object.create(null) as unknown;
     const input: DisposeFailure[] = [
-      { stage: "dynamic", pluginId: "dyn", hookIndex: 1, error: err1 },
+      { stage: "unmount", pluginId: "dyn", hookIndex: 1, error: err1 },
       {
-        stage: "static",
+        stage: "dispose",
         pluginId: "core",
-        unitKind: "provide",
+        unitKind: "service",
         serviceId: "core:db",
         unitLabel: 'service "core:db" (plugin "core")',
         hookIndex: 0,
         error: "second fail",
       },
       {
-        stage: "static",
+        stage: "dispose",
         pluginId: "core",
-        unitKind: "run",
-        runName: "seed",
-        unitLabel: 'boot.run "seed" (plugin "core")',
+        unitKind: "task",
+        taskName: "seed",
+        unitLabel: 'r.task "seed" (plugin "core")',
         hookIndex: 0,
         error: unprintable,
       },
@@ -305,7 +305,7 @@ describe("layer1 errors", () => {
 
     const disposeErr = createDisposeError("shutdown()", input);
     input.push({
-      stage: "dynamic",
+      stage: "unmount",
       pluginId: "later",
       hookIndex: 0,
       error: "later",
@@ -316,38 +316,38 @@ describe("layer1 errors", () => {
     expect(disposeErr.cause).toBe(err1);
     expect(disposeErr.details?.operation).toBe("shutdown()");
     expect(disposeErr.details?.failures).toEqual([
-      { stage: "dynamic", pluginId: "dyn", hookIndex: 1, error: err1 },
+      { stage: "unmount", pluginId: "dyn", hookIndex: 1, error: err1 },
       {
-        stage: "static",
+        stage: "dispose",
         pluginId: "core",
-        unitKind: "provide",
+        unitKind: "service",
         serviceId: "core:db",
         unitLabel: 'service "core:db" (plugin "core")',
         hookIndex: 0,
         error: "second fail",
       },
       {
-        stage: "static",
+        stage: "dispose",
         pluginId: "core",
-        unitKind: "run",
-        runName: "seed",
-        unitLabel: 'boot.run "seed" (plugin "core")',
+        unitKind: "task",
+        taskName: "seed",
+        unitLabel: 'r.task "seed" (plugin "core")',
         hookIndex: 0,
         error: unprintable,
       },
     ]);
     expect(Object.isFrozen(disposeErr.details?.failures)).toBe(true);
     expect(disposeErr.message).toBe(
-      'shutdown() failed with 3 dispose error(s): dynamic plugin "dyn" hook[1]: first fail; service "core:db" (plugin "core") hook[0]: second fail; boot.run "seed" (plugin "core") hook[0]: [unprintable error]',
+      'shutdown() failed with 3 dispose error(s): extension "dyn" hook[1]: first fail; service "core:db" (plugin "core") hook[0]: second fail; r.task "seed" (plugin "core") hook[0]: [unprintable error]',
     );
 
     const undefinedFirst = createDisposeError('unmount("x")', [
-      { stage: "dynamic", pluginId: "x", hookIndex: 0, error: undefined },
+      { stage: "unmount", pluginId: "x", hookIndex: 0, error: undefined },
     ]);
     expect("cause" in undefinedFirst).toBe(true);
     expect(undefinedFirst.cause).toBeUndefined();
     expect(undefinedFirst.details?.failures).toEqual([
-      { stage: "dynamic", pluginId: "x", hookIndex: 0, error: undefined },
+      { stage: "unmount", pluginId: "x", hookIndex: 0, error: undefined },
     ]);
 
     const emptyDispose = createDisposeError("shutdown()", []);
@@ -375,12 +375,12 @@ describe("layer1 errors", () => {
     const d1 = new Error("cleanup 1");
     const d2 = Object.create(null) as unknown;
     const disposeList: DisposeFailure[] = [
-      { stage: "dynamic", pluginId: "p", hookIndex: 1, error: d1 },
-      { stage: "dynamic", pluginId: "p", hookIndex: 0, error: d2 },
+      { stage: "unmount", pluginId: "p", hookIndex: 1, error: d1 },
+      { stage: "unmount", pluginId: "p", hookIndex: 0, error: d2 },
     ];
     const wrapped = wrapRollbackError('mount("p")', undefined, disposeList);
     disposeList.push({
-      stage: "dynamic",
+      stage: "unmount",
       pluginId: "mutated",
       hookIndex: 0,
       error: "mutated",
@@ -394,13 +394,13 @@ describe("layer1 errors", () => {
     if (zeroErr.is("ROLLBACK_FAILED")) {
       expect(zeroErr.details?.operation).toBe('mount("p")');
       expect(zeroErr.details?.failures).toEqual([
-        { stage: "dynamic", pluginId: "p", hookIndex: 1, error: d1 },
-        { stage: "dynamic", pluginId: "p", hookIndex: 0, error: d2 },
+        { stage: "unmount", pluginId: "p", hookIndex: 1, error: d1 },
+        { stage: "unmount", pluginId: "p", hookIndex: 0, error: d2 },
       ]);
       expect(Object.isFrozen(zeroErr.details?.failures)).toBe(true);
     }
     expect(zeroErr.message).toBe(
-      'mount("p") failed (undefined) and rollback encountered 2 dispose error(s): dynamic plugin "p" hook[1]: cleanup 1; dynamic plugin "p" hook[0]: [unprintable error]',
+      'mount("p") failed (undefined) and rollback encountered 2 dispose error(s): extension "p" hook[1]: cleanup 1; extension "p" hook[0]: [unprintable error]',
     );
   });
 });

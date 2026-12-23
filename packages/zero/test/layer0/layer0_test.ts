@@ -1,16 +1,14 @@
+import { testPlugin, testExtension } from "../fixtures.ts";
+import type { PluginDefinition } from "../../src/index.ts";
 import { describe, expect, test } from "bun:test";
 import type {
   BootContext,
-  BootRegisterContext,
+  Registrar,
   DisposeScope,
   LifecycleHook,
   MountContext,
 } from "../../src/layer0/context.ts";
-import {
-  type AnyPluginDefinition,
-  defineDynamicPlugin,
-  defineStaticPlugin,
-} from "../../src/layer0/plugin.ts";
+import { type PluginRegister } from "../../src/layer0/plugin.ts";
 import {
   type AnyServiceDefinition,
   defineService,
@@ -53,7 +51,7 @@ interface CommandService {
 }
 
 describe("layer0 service and plugin definitions", () => {
-  test("defines frozen services with distinct object identity and frozen plugins", () => {
+  test("defines frozen services with distinct object identity and separate plugin identities", () => {
     const dbService = defineService<DbService>("core:db");
     const dbServiceDuplicateId = defineService<DbService>("core:db");
     const dbServiceV2 = defineService<DbService>("core:db@2");
@@ -80,28 +78,19 @@ describe("layer0 service and plugin definitions", () => {
       "cli:commands",
     ]);
 
-    const register = () => {};
-    const mount = () => {};
-    const corePlugin = defineStaticPlugin("core", register);
-    const featurePlugin = defineDynamicPlugin("feature", mount);
-
-    expect(corePlugin.id).toBe("core");
-    expect(corePlugin.kind).toBe("static");
-    expect(corePlugin.register).toBe(register);
-    expect(featurePlugin.id).toBe("feature");
-    expect(featurePlugin.kind).toBe("dynamic");
-    expect(featurePlugin.mount).toBe(mount);
-    expect(Object.isFrozen(corePlugin)).toBe(true);
-    expect(Object.isFrozen(featurePlugin)).toBe(true);
-
-    const allPlugins: readonly AnyPluginDefinition[] = [
-      corePlugin,
-      featurePlugin,
-    ];
-    expect(allPlugins.map((p) => p.kind)).toEqual(["static", "dynamic"]);
+    const register: PluginRegister = (r) => r.ext(() => {});
+    const definition: PluginDefinition = { id: "example", register };
+    expect(definition.register).toBe(register);
+    const checkReadOnly = (): void => {
+      // @ts-expect-error Plugin identity is read-only.
+      definition.id = "other";
+      // @ts-expect-error Identity is required on the Host definition.
+      const missing: PluginDefinition = { register };
+      void missing;
+    };
+    expect(typeof checkReadOnly).toBe("function");
   });
-
-  test("enforces compile-time invariance, declarative static deps/run inference, and dynamic sync use", () => {
+  test("enforces compile-time invariance, service and task dependency inference, and extension lookups", () => {
     const dogService = defineService<Dog>("typed:dog");
     const animalService = defineService<Animal>("typed:animal");
     const configService = defineService<AppConfig>("app:config");
@@ -139,14 +128,14 @@ describe("layer0 service and plugin definitions", () => {
     ): void => void ctx.deps.pool;
 
     const poolService = defineService<DbPool>("db:_pool");
-    const dbPlugin = defineStaticPlugin("db", (boot) => {
+    const dbPlugin = testPlugin("db", (boot) => {
       // Subtype implementation returned for ServiceDefinition<Animal>.
-      boot.provide(animalService, {
+      boot.service(animalService, {
         create: () => dog,
       });
 
       // Required + optional dependencies with async factory and async onDispose.
-      boot.provide(poolService, {
+      boot.service(poolService, {
         deps: { config: configService },
         optDeps: { metrics: metricsService },
         create: async (ctx) => {
@@ -165,7 +154,7 @@ describe("layer0 service and plugin definitions", () => {
       });
 
       // Required dependency with destructured ctx and both sync/async onDispose.
-      boot.provide(dbService, {
+      boot.service(dbService, {
         deps: { pool: poolService },
         create: (ctx) => {
           acceptPoolBoot(ctx);
@@ -195,7 +184,7 @@ describe("layer0 service and plugin definitions", () => {
       });
 
       // No dependencies, sync factory without parameters.
-      boot.provide(cmdService, {
+      boot.service(cmdService, {
         create: () => {
           const map = new Map<
             string,
@@ -225,14 +214,14 @@ describe("layer0 service and plugin definitions", () => {
       });
 
       // No dependencies, using BootContext teardown handle directly without placeholder param.
-      boot.run("noop-teardown", {
+      boot.task("noop-teardown", {
         execute: (ctx) => {
           ctx.onDispose(() => {});
         },
       });
 
       // Shared keys across deps and optDeps do not collide on separate namespaces.
-      boot.run("shared-key-namespaces", {
+      boot.task("shared-key-namespaces", {
         deps: { shared: configService },
         optDeps: { shared: metricsService },
         execute: (ctx) => {
@@ -243,7 +232,7 @@ describe("layer0 service and plugin definitions", () => {
       });
 
       // Pure-consumer static boot task with required + optional deps and DisposeScope usage.
-      boot.run("register-ping", {
+      boot.task("register-ping", {
         deps: { commands: cmdService, db: dbService },
         optDeps: { metrics: metricsService },
         execute: async (ctx) => {
@@ -260,7 +249,7 @@ describe("layer0 service and plugin definitions", () => {
       });
     });
 
-    const featurePlugin = defineDynamicPlugin("feature", (ctx) => {
+    const featurePlugin = testExtension("feature", (ctx) => {
       const db: DbService = ctx.use(dbService);
       const opt: AppConfig | undefined = ctx.tryUse(configService);
       const commands: CommandService = ctx.use(cmdService);
@@ -274,11 +263,11 @@ describe("layer0 service and plugin definitions", () => {
       ctx.onDispose(() => {});
     });
 
-    expect(dbPlugin.kind).toBe("static");
-    expect(featurePlugin.kind).toBe("dynamic");
+    expect(dbPlugin.id).toBe("db");
+    expect(featurePlugin.id).toBe("feature");
 
     const checkRejections = (
-      boot: BootRegisterContext,
+      boot: Registrar,
       ctx: BootContext,
       mount: MountContext,
       scope: DisposeScope,
@@ -288,45 +277,51 @@ describe("layer0 service and plugin definitions", () => {
 
       // @ts-expect-error Bare BootContext does not satisfy typed BootContext requiring deps
       acceptPoolBoot(ctx);
-      // @ts-expect-error BootRegisterContext is not assignable to DisposeScope
+      // @ts-expect-error Registrar is not assignable to DisposeScope
       acceptScope(boot);
-      // @ts-expect-error BootRegisterContext does not expose onStart
+      // @ts-expect-error Registrar has no service lookup.
+      boot.use(dogService);
+      // @ts-expect-error Registrar does not own a cleanup scope.
+      boot.onDispose(() => {});
+      // @ts-expect-error MountContext cannot declare extensions.
+      mount.ext(() => {});
+      // @ts-expect-error Registrar does not expose onStart
       boot.onStart(() => {});
-      // @ts-expect-error BootRegisterContext.provide requires an object spec, not a raw factory
-      boot.provide(dogService, () => dog);
-      boot.provide(dogService, {
+      // @ts-expect-error Registrar.service requires an object spec, not a raw factory
+      boot.service(dogService, () => dog);
+      boot.service(dogService, {
         // @ts-expect-error create return type is checked against ServiceDefinition<T> via NoInfer<T>
         create: () => animal,
       });
-      boot.provide(dogService, {
+      boot.service(dogService, {
         // @ts-expect-error async create return type is checked against ServiceDefinition<T>
         create: async () => animal,
       });
-      // @ts-expect-error BootRegisterContext.provide rejects plain object literal as service
-      boot.provide({ id: "typed:dog" }, { create: () => dog });
-      // @ts-expect-error BootRegisterContext.provide rejects AnyServiceDefinition as service
-      boot.provide(erasedService, { create: () => dog });
-      boot.provide(dogService, {
+      // @ts-expect-error Registrar.service rejects plain object literal as service
+      boot.service({ id: "typed:dog" }, { create: () => dog });
+      // @ts-expect-error Registrar.service rejects AnyServiceDefinition as service
+      boot.service(erasedService, { create: () => dog });
+      boot.service(dogService, {
         // @ts-expect-error deps rejects plain object literal
         deps: { bad: { id: "typed:dog" } },
         create: () => dog,
       });
-      boot.provide(dogService, {
+      boot.service(dogService, {
         // @ts-expect-error deps rejects AnyServiceDefinition
         deps: { bad: erasedService },
         create: () => dog,
       });
-      boot.provide(dogService, {
+      boot.service(dogService, {
         // @ts-expect-error optDeps rejects plain object literal
         optDeps: { bad: { id: "typed:dog" } },
         create: () => dog,
       });
-      boot.provide(dogService, {
+      boot.service(dogService, {
         // @ts-expect-error optDeps rejects AnyServiceDefinition
         optDeps: { bad: erasedService },
         create: () => dog,
       });
-      boot.provide(dogService, {
+      boot.service(dogService, {
         optDeps: { config: configService },
         create: (bootCtx) => {
           // @ts-expect-error optDeps value may be undefined
@@ -335,7 +330,7 @@ describe("layer0 service and plugin definitions", () => {
           return dog;
         },
       });
-      boot.provide(dogService, {
+      boot.service(dogService, {
         deps: { config: configService },
         optDeps: { metrics: metricsService },
         create: (bootCtx) => {
@@ -350,7 +345,7 @@ describe("layer0 service and plugin definitions", () => {
           return dog;
         },
       });
-      boot.provide(dogService, {
+      boot.service(dogService, {
         create: (bootCtx) => {
           // @ts-expect-error cannot access undeclared dependency key on ctx.deps
           const missing = bootCtx.deps.missing;
@@ -362,20 +357,20 @@ describe("layer0 service and plugin definitions", () => {
         },
       });
 
-      // @ts-expect-error boot.run requires a name as its first argument
-      boot.run({ execute: () => {} });
-      boot.run("bad-deps", {
-        // @ts-expect-error boot.run deps rejects plain object literal
+      // @ts-expect-error boot.task requires a name as its first argument
+      boot.task({ execute: () => {} });
+      boot.task("bad-deps", {
+        // @ts-expect-error boot.task deps rejects plain object literal
         deps: { bad: { id: "typed:dog" } },
         execute: () => {},
       });
-      boot.run("bad-opt-deps", {
-        // @ts-expect-error boot.run optDeps rejects plain object literal
+      boot.task("bad-opt-deps", {
+        // @ts-expect-error boot.task optDeps rejects plain object literal
         optDeps: { bad: { id: "typed:dog" } },
         execute: () => {},
       });
-      boot.run("bad-return", {
-        // @ts-expect-error boot.run async execute must resolve to void
+      boot.task("bad-return", {
+        // @ts-expect-error boot.task async execute must resolve to void
         execute: async () => 123,
       });
 
@@ -390,8 +385,8 @@ describe("layer0 service and plugin definitions", () => {
       mount.use(erasedService);
       // @ts-expect-error MountContext no longer exposes useN
       mount.useN(dogService);
-      // @ts-expect-error MountContext no longer exposes provide
-      mount.provide(dogService, dog);
+      // @ts-expect-error MountContext no longer exposes service
+      mount.service(dogService, dog);
       // @ts-expect-error MountContext.onUnmount was unified into onDispose
       mount.onUnmount(() => {});
       // @ts-expect-error MountContext must not expose onStart
@@ -406,7 +401,7 @@ describe("layer0 service and plugin definitions", () => {
       scope.onStart(() => {});
       // @ts-expect-error DisposeScope must not expose onStop
       scope.onStop(() => {});
-      // @ts-expect-error BootRegisterContext does not expose onStop
+      // @ts-expect-error Registrar does not expose onStop
       boot.onStop(() => {});
       // @ts-expect-error BootContext.onStart hook signal parameter must be AbortSignal
       ctx.onStart((bad: number) => void bad);

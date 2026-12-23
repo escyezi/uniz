@@ -6,9 +6,11 @@ export type ZeroErrorCode =
   | "INVALID_PHASE"
   | "REENTRANT_OPERATION"
   | "CONTEXT_REVOKED"
+  | "PLUGIN_REQUIRES_BOOT"
+  | "PLUGIN_NOT_REMOVABLE"
   | "DUPLICATE_PLUGIN"
   | "DUPLICATE_SERVICE"
-  | "DUPLICATE_RUN"
+  | "DUPLICATE_TASK"
   | "MISSING_DEPENDENCY"
   | "DEPENDENCY_CYCLE"
   | "SERVICE_NOT_FOUND"
@@ -16,12 +18,12 @@ export type ZeroErrorCode =
   | "DISPOSE_FAILED"
   | "ROLLBACK_FAILED";
 
-/** Attributed cleanup failure emitted by a static boot unit hook (`"stop"` or `"static"`). */
-export type StaticUnitHookFailure<TStage extends "stop" | "static"> =
+/** Attributed cleanup failure emitted by a boot unit hook (`"stop"` or `"dispose"`). */
+export type UnitHookFailure<TStage extends "stop" | "dispose"> =
   | {
       readonly stage: TStage;
       readonly pluginId: string;
-      readonly unitKind: "provide";
+      readonly unitKind: "service";
       readonly serviceId: string;
       readonly unitLabel: string;
       readonly hookIndex: number;
@@ -30,30 +32,29 @@ export type StaticUnitHookFailure<TStage extends "stop" | "static"> =
   | {
       readonly stage: TStage;
       readonly pluginId: string;
-      readonly unitKind: "run";
-      readonly runName: string;
+      readonly unitKind: "task";
+      readonly taskName: string;
       readonly unitLabel: string;
       readonly hookIndex: number;
       readonly error: unknown;
     };
 
-/** Cleanup failure emitted by a static boot unit's `onStop` hook. */
-export type StaticStopFailure = StaticUnitHookFailure<"stop">;
+/** Cleanup failure emitted by a boot unit's `onStop` hook. */
+export type StopFailure = UnitHookFailure<"stop">;
 
-/** Cleanup failure emitted by a dynamic plugin's `onDispose` hook. */
-export interface DynamicDisposeFailure {
-  readonly stage: "dynamic";
+/** Cleanup failure emitted by an extension's `onDispose` hook. */
+export interface MountFailure {
+  readonly stage: "unmount";
   readonly pluginId: string;
   readonly hookIndex: number;
   readonly error: unknown;
 }
 
-/** Cleanup failure emitted by a static boot unit's `onDispose` hook. */
-export type StaticDisposeFailure = StaticUnitHookFailure<"static">;
+/** Cleanup failure emitted by a boot unit's `onDispose` hook. */
+export type UnitDisposeFailure = UnitHookFailure<"dispose">;
 
 /** Attributed cleanup failure recorded during stop, teardown, or rollback. */
-export type DisposeFailure =
-  StaticStopFailure | DynamicDisposeFailure | StaticDisposeFailure;
+export type DisposeFailure = StopFailure | MountFailure | UnitDisposeFailure;
 
 interface ZeroErrorDetailsTable {
   readonly INVALID_ARGUMENT: {
@@ -78,13 +79,21 @@ interface ZeroErrorDetailsTable {
     readonly phase: string;
   };
   readonly CONTEXT_REVOKED: {
-    readonly contextKind: "boot_register" | "boot_unit" | "mount";
+    readonly contextKind: "registrar" | "boot_unit" | "mount";
     readonly pluginId: string;
     readonly unitLabel?: string;
   };
+  readonly PLUGIN_REQUIRES_BOOT: {
+    readonly pluginId: string;
+    readonly operation: "mount" | "mountAll";
+  };
+  readonly PLUGIN_NOT_REMOVABLE: {
+    readonly pluginId: string;
+    readonly operation: "unmount";
+  };
   readonly DUPLICATE_PLUGIN: {
     readonly pluginId: string;
-    readonly kind: "static" | "dynamic";
+    readonly operation: "boot" | "mount" | "mountAll";
     readonly sameReference: boolean;
   };
   readonly DUPLICATE_SERVICE: {
@@ -93,8 +102,8 @@ interface ZeroErrorDetailsTable {
     readonly existingPluginId: string;
     readonly sameReference: boolean;
   };
-  readonly DUPLICATE_RUN: {
-    readonly runName: string;
+  readonly DUPLICATE_TASK: {
+    readonly taskName: string;
     readonly pluginId: string;
   };
   readonly MISSING_DEPENDENCY: {
@@ -137,15 +146,15 @@ export interface ZeroErrorOptions<C extends ZeroErrorCode = ZeroErrorCode> {
 
 const EMPTY_DISPOSE_FAILURES: readonly DisposeFailure[] = Object.freeze([]);
 
-function freezeStaticFailure<TStage extends "stop" | "static">(
-  failure: StaticUnitHookFailure<TStage>,
-): StaticUnitHookFailure<TStage> {
+function freezeUnitFailure<TStage extends "stop" | "dispose">(
+  failure: UnitHookFailure<TStage>,
+): UnitHookFailure<TStage> {
   return Object.freeze(
-    failure.unitKind === "provide"
+    failure.unitKind === "service"
       ? {
           stage: failure.stage,
           pluginId: failure.pluginId,
-          unitKind: "provide" as const,
+          unitKind: "service" as const,
           serviceId: failure.serviceId,
           unitLabel: failure.unitLabel,
           hookIndex: failure.hookIndex,
@@ -154,8 +163,8 @@ function freezeStaticFailure<TStage extends "stop" | "static">(
       : {
           stage: failure.stage,
           pluginId: failure.pluginId,
-          unitKind: "run" as const,
-          runName: failure.runName,
+          unitKind: "task" as const,
+          taskName: failure.taskName,
           unitLabel: failure.unitLabel,
           hookIndex: failure.hookIndex,
           error: failure.error,
@@ -165,17 +174,15 @@ function freezeStaticFailure<TStage extends "stop" | "static">(
 
 /** Creates a frozen defensive copy of a `DisposeFailure`. */
 export function freezeDisposeFailure(failure: DisposeFailure): DisposeFailure {
-  if (failure.stage === "dynamic") {
+  if (failure.stage === "unmount") {
     return Object.freeze({
-      stage: "dynamic" as const,
+      stage: "unmount" as const,
       pluginId: failure.pluginId,
       hookIndex: failure.hookIndex,
       error: failure.error,
     });
   }
-  return failure.stage === "stop"
-    ? freezeStaticFailure(failure)
-    : freezeStaticFailure(failure);
+  return freezeUnitFailure(failure);
 }
 
 /** Creates a frozen defensive copy of a `DisposeFailure` list. */
@@ -251,13 +258,13 @@ export function formatDisposeFailure(failure: DisposeFailure): string {
     return `${failure.unitLabel} onStop[${failure.hookIndex}]: ${formatErrorSummary(failure.error)}`;
   }
   const owner =
-    failure.stage === "dynamic"
-      ? `dynamic plugin "${failure.pluginId}"`
+    failure.stage === "unmount"
+      ? `extension "${failure.pluginId}"`
       : failure.unitLabel;
   return `${owner} hook[${failure.hookIndex}]: ${formatErrorSummary(failure.error)}`;
 }
 
-/** Input describing a duplicate static service registration or binding conflict. */
+/** Input describing a duplicate service registration or binding conflict. */
 export interface DuplicateServiceErrorInput {
   readonly serviceId: string;
   readonly pluginId: string;

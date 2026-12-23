@@ -1,67 +1,29 @@
 import type {
-  AnyServiceDefinition,
   BootContext,
-  BootRegisterContext,
   LifecycleHook,
   MountContext,
 } from "../layer0/index.ts";
 import {
-  createDuplicateServiceError,
-  type DynamicDisposeFailure,
-  type StaticDisposeFailure,
-  type StaticStopFailure,
-  type StaticUnitHookFailure,
+  type MountFailure,
+  type UnitDisposeFailure,
+  type StopFailure,
+  type UnitHookFailure,
   ZeroError,
   type ZeroErrorDetails,
 } from "./errors.ts";
-import type { StaticUnitIdentity } from "./observer.ts";
-import type { BootUnit, ProvideUnit, RunUnit } from "./planner.ts";
+import type { UnitIdentity } from "./observer.ts";
+import type { BootUnit } from "./planner.ts";
 import type { ReadonlyServiceRegistry } from "./registry.ts";
-import {
-  assertHookFunction,
-  assertNotThenable,
-  assertValidId,
-  validateService,
-  validateSpec,
-} from "./validate.ts";
+import { assertHookFunction, assertNotThenable } from "./validate.ts";
 
-/** Asynchronous or synchronous cleanup callback registered during static boot. */
+/** Asynchronous or synchronous cleanup callback registered during boot. */
 export type AsyncDisposeHook = () => void | Promise<void>;
 
-/** Strictly synchronous cleanup callback registered during dynamic mount. */
+/** Strictly synchronous cleanup callback registered during mount. */
 export type SyncDisposeHook = () => void;
 
-/** Lifecycle phase of a `BootCollector`. */
-export type BootCollectorPhase = "collecting" | "sealed";
-
-/**
- * Self-contained collector for synchronous static plugin `register(boot)` declarations.
- * Enforces immediate service ref/id uniqueness inside `boot.provide()` and per-plugin
- * task name uniqueness inside `boot.run()`, and seals once finished.
- */
-export interface BootCollector {
-  /** Returns whether the collector is still accepting registrations or has been sealed. */
-  phase(): BootCollectorPhase;
-
-  /**
-   * Creates a revocable `BootRegisterContext` bound to this collector for one static plugin.
-   *
-   * @throws {ZeroError} With `INVALID_PHASE` if the collector has already been sealed.
-   */
-  createScope(pluginId: string): {
-    readonly ctx: BootRegisterContext;
-    readonly revoke: () => void;
-  };
-
-  /**
-   * Seals the collector against further registrations and returns the frozen list of collected boot units.
-   *
-   * @throws {ZeroError} With `INVALID_PHASE` if called more than once.
-   */
-  finish(): readonly BootUnit[];
-}
-
-function createRevocation(
+/** Shares the same post-callback guard across declaration and execution scopes. */
+export function createRevocation(
   subject: string,
   details: ZeroErrorDetails<"CONTEXT_REVOKED">,
 ): {
@@ -79,192 +41,6 @@ function createRevocation(
     },
     revoke() {
       active = false;
-    },
-  };
-}
-
-interface BootCollectorState {
-  readonly collectedUnits: BootUnit[];
-  readonly providerByRef: Map<AnyServiceDefinition, string>;
-  readonly providerById: Map<string, string>;
-  readonly assertCollecting: (action: string, operation: string) => void;
-}
-
-/**
- * Top-level helper so `BootRegisterContext` closures never inherit `createBootCollector()`'s
- * lexical environment; clearing `stateSlot` on revoke completely severs references to collected units.
- */
-function createBootRegisterScope(
-  pluginId: string,
-  initialState: BootCollectorState,
-): {
-  readonly ctx: BootRegisterContext;
-  readonly revoke: () => void;
-} {
-  const { assertActive, revoke: revokeFlag } = createRevocation(
-    `BootRegisterContext for plugin "${pluginId}"`,
-    { contextKind: "boot_register", pluginId },
-  );
-  let stateSlot: BootCollectorState | null = initialState;
-  let seenRunNamesSlot: Set<string> | null = new Set<string>();
-
-  const revoke = (): void => {
-    revokeFlag();
-    stateSlot = null;
-    seenRunNamesSlot = null;
-  };
-
-  const ctx: BootRegisterContext = Object.freeze({
-    id: pluginId,
-
-    provide(service: unknown, spec: unknown) {
-      assertActive();
-      const state = stateSlot!;
-      state.assertCollecting(
-        `call boot.provide() for plugin "${pluginId}"`,
-        "boot.provide()",
-      );
-
-      const validatedService = validateService(
-        service,
-        `plugin "${pluginId}" boot.provide`,
-      );
-      const label = `service "${validatedService.id}" (plugin "${pluginId}")`;
-      const validatedSpec = validateSpec<ProvideUnit["create"]>(
-        spec,
-        "create",
-        "provide",
-        label,
-      );
-
-      const existingRefPluginId = state.providerByRef.get(validatedService.ref);
-      if (existingRefPluginId !== undefined) {
-        throw createDuplicateServiceError({
-          serviceId: validatedService.id,
-          pluginId,
-          existingPluginId: existingRefPluginId,
-          sameReference: true,
-          verb: "provided",
-        });
-      }
-      const existingIdPluginId = state.providerById.get(validatedService.id);
-      if (existingIdPluginId !== undefined) {
-        throw createDuplicateServiceError({
-          serviceId: validatedService.id,
-          pluginId,
-          existingPluginId: existingIdPluginId,
-          sameReference: false,
-          verb: "provided",
-        });
-      }
-
-      const unit: ProvideUnit = {
-        kind: "provide",
-        pluginId,
-        service: validatedService.ref,
-        serviceId: validatedService.id,
-        label,
-        deps: validatedSpec.deps,
-        optDeps: validatedSpec.optDeps,
-        create: validatedSpec.fn,
-      };
-      state.providerByRef.set(validatedService.ref, pluginId);
-      state.providerById.set(validatedService.id, pluginId);
-      state.collectedUnits.push(unit);
-    },
-
-    run(name: unknown, spec: unknown) {
-      assertActive();
-      const state = stateSlot!;
-      const seenRunNames = seenRunNamesSlot!;
-      state.assertCollecting(
-        `call boot.run() for plugin "${pluginId}"`,
-        "boot.run()",
-      );
-
-      const runName = assertValidId(
-        name,
-        `plugin "${pluginId}" boot.run`,
-        "name",
-      );
-      const label = `boot.run "${runName}" (plugin "${pluginId}")`;
-      const validatedSpec = validateSpec<RunUnit["execute"]>(
-        spec,
-        "execute",
-        "run",
-        label,
-      );
-      if (seenRunNames.has(runName)) {
-        throw new ZeroError(
-          "DUPLICATE_RUN",
-          `Boot run "${runName}" is already registered in plugin "${pluginId}".`,
-          { details: { runName, pluginId } },
-        );
-      }
-      seenRunNames.add(runName);
-      state.collectedUnits.push({
-        kind: "run",
-        pluginId,
-        runName,
-        label,
-        deps: validatedSpec.deps,
-        optDeps: validatedSpec.optDeps,
-        execute: validatedSpec.fn,
-      });
-    },
-  });
-
-  return { ctx, revoke };
-}
-
-/** Creates an isolated `BootCollector` for one static boot registration pass. */
-export function createBootCollector(): BootCollector {
-  let currentPhase: BootCollectorPhase = "collecting";
-  const collectedUnits: BootUnit[] = [];
-  const providerByRef = new Map<AnyServiceDefinition, string>();
-  const providerById = new Map<string, string>();
-
-  const assertCollecting = (action: string, operation: string): void => {
-    if (currentPhase !== "collecting") {
-      throw new ZeroError(
-        "INVALID_PHASE",
-        `Cannot ${action} after boot registration collection has been sealed.`,
-        { details: { operation, phase: currentPhase } },
-      );
-    }
-  };
-
-  const collectorState: BootCollectorState = {
-    collectedUnits,
-    providerByRef,
-    providerById,
-    assertCollecting,
-  };
-
-  return {
-    phase(): BootCollectorPhase {
-      return currentPhase;
-    },
-
-    createScope(pluginId: string): {
-      readonly ctx: BootRegisterContext;
-      readonly revoke: () => void;
-    } {
-      assertCollecting(
-        `open BootRegisterContext for plugin "${pluginId}"`,
-        "collector.createScope()",
-      );
-      return createBootRegisterScope(pluginId, collectorState);
-    },
-
-    finish(): readonly BootUnit[] {
-      assertCollecting("finish boot collection", "collector.finish()");
-      currentPhase = "sealed";
-      const units = Object.freeze([...collectedUnits]);
-      collectedUnits.length = 0;
-      providerByRef.clear();
-      providerById.clear();
-      return units;
     },
   };
 }
@@ -329,23 +105,23 @@ export function createBootUnitScope(
   return { ctx, startHooks, stopHooks, hooks: disposeHooks, revoke };
 }
 
-/** Creates a revocable `MountContext` backed by a frozen `ReadonlyServiceRegistry` for one dynamic plugin. */
+/** Creates a revocable `MountContext` backed by a frozen `ReadonlyServiceRegistry` for one extension. */
 export function createMountScope(
   pluginId: string,
   registry: ReadonlyServiceRegistry,
+  hooks: SyncDisposeHook[] = [],
 ): {
   readonly ctx: MountContext;
   readonly hooks: readonly SyncDisposeHook[];
   readonly revoke: () => void;
 } {
   const { assertActive, revoke: revokeFlag } = createRevocation(
-    `MountContext for dynamic plugin "${pluginId}"`,
+    `MountContext for extension "${pluginId}"`,
     { contextKind: "mount", pluginId },
   );
   // Keep registry and hook stack off `ctx` closures via nullable slots so a retained revoked
   // `MountContext` cannot pin its own plugin's `onDispose` hooks or the registry after unmount/shutdown.
   let registrySlot: ReadonlyServiceRegistry | null = registry;
-  const hooks: SyncDisposeHook[] = [];
   let hooksSlot: SyncDisposeHook[] | null = hooks;
 
   const revoke = (): void => {
@@ -361,7 +137,7 @@ export function createMountScope(
       assertActive();
       return registrySlot!.getRequired<T>(
         service,
-        `Dynamic plugin "${pluginId}" ctx.use()`,
+        `Extension "${pluginId}" ctx.use()`,
       );
     },
 
@@ -369,13 +145,13 @@ export function createMountScope(
       assertActive();
       return registrySlot!.getOptional<T>(
         service,
-        `Dynamic plugin "${pluginId}" ctx.tryUse()`,
+        `Extension "${pluginId}" ctx.tryUse()`,
       );
     },
 
     onDispose(hook: SyncDisposeHook) {
       assertActive();
-      assertHookFunction(hook, `Dynamic plugin "${pluginId}"`);
+      assertHookFunction(hook, `Extension "${pluginId}"`);
       hooksSlot!.push(hook);
     },
   });
@@ -387,20 +163,20 @@ export function createMountScope(
 export function runSyncDisposeHooks(
   hooks: readonly SyncDisposeHook[],
   pluginId: string,
-): DynamicDisposeFailure[] {
-  const failures: DynamicDisposeFailure[] = [];
+): MountFailure[] {
+  const failures: MountFailure[] = [];
   for (let i = hooks.length - 1; i >= 0; i--) {
     try {
       const hook = hooks[i]!;
       const result: unknown = hook();
-      assertNotThenable(result, `Dynamic plugin "${pluginId}" onDispose()`, {
+      assertNotThenable(result, `Extension "${pluginId}" onDispose()`, {
         pluginId,
         hookIndex: i,
       });
     } catch (error) {
       failures.push(
         Object.freeze({
-          stage: "dynamic" as const,
+          stage: "unmount" as const,
           pluginId,
           hookIndex: i,
           error,
@@ -411,24 +187,24 @@ export function runSyncDisposeHooks(
   return failures;
 }
 
-async function runAsyncUnitHooks<TStage extends "stop" | "static", THook>(
+async function runAsyncUnitHooks<TStage extends "stop" | "dispose", THook>(
   stage: TStage,
   hooks: readonly THook[],
-  unit: StaticUnitIdentity,
+  unit: UnitIdentity,
   invoke: (hook: THook) => void | Promise<void>,
-): Promise<StaticUnitHookFailure<TStage>[]> {
-  const failures: StaticUnitHookFailure<TStage>[] = [];
+): Promise<UnitHookFailure<TStage>[]> {
+  const failures: UnitHookFailure<TStage>[] = [];
   for (let i = hooks.length - 1; i >= 0; i--) {
     try {
       await invoke(hooks[i]!);
     } catch (error) {
       failures.push(
         Object.freeze(
-          unit.kind === "provide"
+          unit.kind === "service"
             ? {
                 stage,
                 pluginId: unit.pluginId,
-                unitKind: "provide" as const,
+                unitKind: "service" as const,
                 serviceId: unit.serviceId,
                 unitLabel: unit.label,
                 hookIndex: i,
@@ -437,8 +213,8 @@ async function runAsyncUnitHooks<TStage extends "stop" | "static", THook>(
             : {
                 stage,
                 pluginId: unit.pluginId,
-                unitKind: "run" as const,
-                runName: unit.runName,
+                unitKind: "task" as const,
+                taskName: unit.taskName,
                 unitLabel: unit.label,
                 hookIndex: i,
                 error,
@@ -450,19 +226,19 @@ async function runAsyncUnitHooks<TStage extends "stop" | "static", THook>(
   return failures;
 }
 
-/** Runs static `onStop` hooks sequentially in LIFO order, returning attributed failures without aborting teardown. */
+/** Runs `onStop` hooks sequentially in LIFO order, returning attributed failures without aborting teardown. */
 export function runAsyncStopHooks(
   hooks: readonly LifecycleHook[],
-  unit: StaticUnitIdentity,
+  unit: UnitIdentity,
   signal: AbortSignal,
-): Promise<StaticStopFailure[]> {
+): Promise<StopFailure[]> {
   return runAsyncUnitHooks("stop", hooks, unit, (hook) => hook(signal));
 }
 
-/** Runs static cleanup hooks sequentially in LIFO order, returning attributed failures without aborting teardown. */
+/** Runs unit cleanup hooks sequentially in LIFO order, returning attributed failures without aborting teardown. */
 export function runAsyncDisposeHooks(
   hooks: readonly AsyncDisposeHook[],
-  unit: StaticUnitIdentity,
-): Promise<StaticDisposeFailure[]> {
-  return runAsyncUnitHooks("static", hooks, unit, (hook) => hook());
+  unit: UnitIdentity,
+): Promise<UnitDisposeFailure[]> {
+  return runAsyncUnitHooks("dispose", hooks, unit, (hook) => hook());
 }

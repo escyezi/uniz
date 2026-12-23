@@ -1,12 +1,11 @@
+import { testPlugin, testExtension } from "../fixtures.ts";
 import { describe, expect, test } from "bun:test";
 import {
   createHost,
-  defineDynamicPlugin,
   defineService,
-  defineStaticPlugin,
   type HostEvent,
   type HostOptions,
-  type StaticUnitIdentity,
+  type UnitIdentity,
 } from "../../src/index.ts";
 import {
   createDeferred,
@@ -86,8 +85,8 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     });
 
     await host.boot([
-      defineStaticPlugin("core", (boot) => {
-        boot.provide(dbSvc, {
+      testPlugin("core", (boot) => {
+        boot.service(dbSvc, {
           deps: { config: configSvc },
           optDeps: { opt: optSvc },
           create: (ctx) => {
@@ -95,29 +94,28 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
             return `db(${ctx.deps.config})`;
           },
         });
-        boot.run("seed", {
+        boot.task("seed", {
           deps: { db: dbSvc },
           optDeps: { resolvedCfg: configSvc, forgedCfg: forgedConfigSvc },
           execute: () => {},
         });
       }),
-      defineStaticPlugin("cfg", (boot) => {
-        // Pure service without onDispose hooks -> should not emit static:dispose:* on shutdown.
-        boot.provide(configSvc, { create: () => "mem" });
+      testPlugin("cfg", (boot) => {
+        // Pure service without onDispose hooks -> should not emit dispose:unit:* on shutdown.
+        boot.service(configSvc, { create: () => "mem" });
       }),
     ]);
 
-    const d1 = defineDynamicPlugin("d1", (ctx) => {
+    const d1 = testExtension("d1", (ctx) => {
       ctx.onDispose(() => {});
     });
-    const d2 = defineDynamicPlugin("d2", () => {});
-    const unmounted = defineDynamicPlugin("never-mounted", () => {});
+    const d2 = testExtension("d2", () => {});
 
     host.mount(d1);
     host.mountAll([d2]);
     // Unmounting an unmounted plugin returns false and emits no event.
-    expect(host.unmount(unmounted)).toBe(false);
-    expect(host.unmount(d1)).toBe(true);
+    expect(host.unmount("never-mounted")).toBe(false);
+    expect(host.unmount(d1.id)).toBe(true);
 
     const p1 = host.shutdown();
     const p2 = host.shutdown();
@@ -134,22 +132,22 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
       "boot:unit:end",
       "boot:unit:start", // core:db
       "boot:unit:end",
-      "boot:unit:start", // boot.run "seed"
+      "boot:unit:start", // r.task "seed"
       "boot:unit:end",
       "phase:change", // booting -> running
       "boot:end",
-      "dynamic:mount:start", // d1
-      "dynamic:mount:end",
-      "dynamic:mount:start", // d2 (batch)
-      "dynamic:mount:end",
-      "dynamic:unmount:start", // d1 (unmount)
-      "dynamic:unmount:end",
+      "mount:start", // d1
+      "mount:end",
+      "mount:start", // d2 (batch)
+      "mount:end",
+      "unmount:start", // d1 (unmount)
+      "unmount:end",
       "phase:change", // running -> shutting_down
       "shutdown:start",
-      "dynamic:unmount:start", // d2 (shutdown)
-      "dynamic:unmount:end",
-      "static:dispose:start", // core:db only (cfg and seed have 0 hooks)
-      "static:dispose:end",
+      "unmount:start", // d2 (shutdown)
+      "unmount:end",
+      "dispose:unit:start", // core:db only (cfg and seed have 0 hooks)
+      "dispose:unit:end",
       "phase:change", // shutting_down -> stopped
       "shutdown:end",
     ]);
@@ -157,13 +155,13 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     const planEvent = events.find((e) => e.type === "boot:plan");
     expect(planEvent).toBeDefined();
     if (planEvent?.type === "boot:plan") {
-      expect(Object.isFrozen(planEvent.staticPlugins)).toBe(true);
+      expect(Object.isFrozen(planEvent.pluginIds)).toBe(true);
       expect(Object.isFrozen(planEvent.units)).toBe(true);
-      expect(planEvent.staticPlugins).toEqual(["core", "cfg"]);
+      expect(planEvent.pluginIds).toEqual(["core", "cfg"]);
       expect(planEvent.units.map((u) => u.label)).toEqual([
         'service "core:config" (plugin "cfg")',
         'service "core:db" (plugin "core")',
-        'boot.run "seed" (plugin "core")',
+        'r.task "seed" (plugin "core")',
       ]);
       expect(planEvent.units[1]!.deps).toEqual([
         { key: "config", serviceId: "core:config" },
@@ -185,18 +183,18 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
       }
     }
 
-    // boot:unit:* and static:dispose:* carry lightweight frozen StaticUnitIdentity without deps/optDeps.
-    const dbUnitIdentity: StaticUnitIdentity = {
-      kind: "provide",
+    // boot:unit:* and dispose:unit:* carry lightweight frozen UnitIdentity without deps/optDeps.
+    const dbUnitIdentity: UnitIdentity = {
+      kind: "service",
       pluginId: "core",
       serviceId: "core:db",
       label: 'service "core:db" (plugin "core")',
     };
-    const seedUnitIdentity: StaticUnitIdentity = {
-      kind: "run",
+    const seedUnitIdentity: UnitIdentity = {
+      kind: "task",
       pluginId: "core",
-      runName: "seed",
-      label: 'boot.run "seed" (plugin "core")',
+      taskName: "seed",
+      label: 'r.task "seed" (plugin "core")',
     };
     const unitStarts = events.filter((e) => e.type === "boot:unit:start");
     const unitEnds = events.filter((e) => e.type === "boot:unit:end");
@@ -209,13 +207,11 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     expect(unitEnds[2]!.unit).toEqual(seedUnitIdentity);
 
     const staticDisposeStart = events.find(
-      (e) => e.type === "static:dispose:start",
+      (e) => e.type === "dispose:unit:start",
     );
-    const staticDisposeEnd = events.find(
-      (e) => e.type === "static:dispose:end",
-    );
+    const staticDisposeEnd = events.find((e) => e.type === "dispose:unit:end");
     expect(staticDisposeStart).toEqual({
-      type: "static:dispose:start",
+      type: "dispose:unit:start",
       unit: dbUnitIdentity,
       reason: "shutdown",
       hookCount: 1,
@@ -223,7 +219,7 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     expect(Object.isFrozen(staticDisposeStart!.unit)).toBe(true);
     expect("deps" in staticDisposeStart!.unit).toBe(false);
     expect(staticDisposeEnd).toEqual({
-      type: "static:dispose:end",
+      type: "dispose:unit:end",
       unit: dbUnitIdentity,
       reason: "shutdown",
       failures: [],
@@ -233,9 +229,9 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     expect(shutdownStart).toEqual({
       type: "shutdown:start",
       fromPhase: "booted",
-      staticStopUnitCount: 0,
-      dynamicCount: 1,
-      staticDisposeUnitCount: 1,
+      stopUnitCount: 0,
+      mountCount: 1,
+      disposeUnitCount: 1,
     });
   });
 
@@ -251,9 +247,9 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
       {
         type: "shutdown:start",
         fromPhase: "created",
-        staticStopUnitCount: 0,
-        dynamicCount: 0,
-        staticDisposeUnitCount: 0,
+        stopUnitCount: 0,
+        mountCount: 0,
+        disposeUnitCount: 0,
       },
       { type: "shutdown:end", failures: [] },
     ]);
@@ -265,9 +261,9 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     });
     const cycleErr = await expectRejectCode(
       preflightHost.boot([
-        defineStaticPlugin("p", (boot) => {
+        testPlugin("p", (boot) => {
           const a = defineService<string>("core:a");
-          boot.provide(a, { deps: { a }, create: () => "a" });
+          boot.service(a, { deps: { a }, create: () => "a" });
         }),
       ]),
       "DEPENDENCY_CYCLE",
@@ -287,8 +283,8 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     const rbHost = createHost({ onEvent: (e) => rbEvents.push(e) });
     const rbWrapped = await expectRejectCode(
       rbHost.boot([
-        defineStaticPlugin("p", (boot) => {
-          boot.provide(svcA, {
+        testPlugin("p", (boot) => {
+          boot.service(svcA, {
             create: (ctx) => {
               ctx.onDispose(() => {
                 throw disposeErr;
@@ -296,7 +292,7 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
               return "a";
             },
           });
-          boot.run("boom", {
+          boot.task("boom", {
             deps: { a: svcA },
             execute: () => {
               throw primary;
@@ -315,8 +311,8 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
       "boot:unit:start",
       "boot:unit:end",
       "boot:rollback:start",
-      "static:dispose:start",
-      "static:dispose:end",
+      "dispose:unit:start",
+      "dispose:unit:end",
       "boot:rollback:end",
       "phase:change",
       "boot:end",
@@ -327,10 +323,10 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     expect(failedUnitEnd).toEqual({
       type: "boot:unit:end",
       unit: {
-        kind: "run",
+        kind: "task",
         pluginId: "p",
-        runName: "boom",
-        label: 'boot.run "boom" (plugin "p")',
+        taskName: "boom",
+        label: 'r.task "boom" (plugin "p")',
       },
       ok: false,
       error: primary,
@@ -344,34 +340,34 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     }
 
     const rbDisposeStart = rbEvents.find(
-      (e) => e.type === "static:dispose:start",
+      (e) => e.type === "dispose:unit:start",
     );
-    const rbDisposeEnd = rbEvents.find((e) => e.type === "static:dispose:end");
-    const svcAIdentity: StaticUnitIdentity = {
-      kind: "provide",
+    const rbDisposeEnd = rbEvents.find((e) => e.type === "dispose:unit:end");
+    const svcAIdentity: UnitIdentity = {
+      kind: "service",
       pluginId: "p",
       serviceId: "core:a",
       label: 'service "core:a" (plugin "p")',
     };
     expect(rbDisposeStart).toEqual({
-      type: "static:dispose:start",
+      type: "dispose:unit:start",
       unit: svcAIdentity,
       reason: "rollback",
       hookCount: 1,
     });
-    if (rbDisposeStart?.type === "static:dispose:start") {
+    if (rbDisposeStart?.type === "dispose:unit:start") {
       expect(Object.isFrozen(rbDisposeStart.unit)).toBe(true);
       expect("deps" in rbDisposeStart.unit).toBe(false);
     }
     expect(rbDisposeEnd).toEqual({
-      type: "static:dispose:end",
+      type: "dispose:unit:end",
       unit: svcAIdentity,
       reason: "rollback",
       failures: [
         {
-          stage: "static",
+          stage: "dispose",
           pluginId: "p",
-          unitKind: "provide",
+          unitKind: "service",
           serviceId: "core:a",
           unitLabel: 'service "core:a" (plugin "p")',
           hookIndex: 0,
@@ -392,12 +388,12 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     const mountPrimary = new Error("b boom");
     const bOwnErr = new Error("b cleanup");
     const aRbErr = new Error("a cleanup");
-    const pA = defineDynamicPlugin("a", (ctx) => {
+    const pA = testExtension("a", (ctx) => {
       ctx.onDispose(() => {
         throw aRbErr;
       });
     });
-    const pB = defineDynamicPlugin("b", (ctx) => {
+    const pB = testExtension("b", (ctx) => {
       ctx.onDispose(() => {
         throw bOwnErr;
       });
@@ -406,37 +402,49 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     expectZeroError(() => dynHost.mountAll([pA, pB]), "ROLLBACK_FAILED");
 
     expect(dynEvents).toEqual([
-      { type: "dynamic:mount:start", pluginId: "a", batch: true },
+      { type: "mount:start", pluginId: "a", batch: true },
       {
-        type: "dynamic:mount:end",
+        type: "mount:end",
         pluginId: "a",
         batch: true,
         ok: true,
         disposeHookCount: 1,
       },
-      { type: "dynamic:mount:start", pluginId: "b", batch: true },
+      { type: "mount:start", pluginId: "b", batch: true },
       {
-        type: "dynamic:mount:end",
+        type: "mount:end",
         pluginId: "b",
         batch: true,
         ok: false,
         error: mountPrimary,
-        rollbackFailures: [
-          { stage: "dynamic", pluginId: "b", hookIndex: 0, error: bOwnErr },
+        extIndex: 0,
+      },
+      {
+        type: "unmount:start",
+        pluginId: "b",
+        reason: "rollback",
+        hookCount: 1,
+      },
+      {
+        type: "unmount:end",
+        pluginId: "b",
+        reason: "rollback",
+        failures: [
+          { stage: "unmount", pluginId: "b", hookIndex: 0, error: bOwnErr },
         ],
       },
       {
-        type: "dynamic:unmount:start",
+        type: "unmount:start",
         pluginId: "a",
         reason: "rollback",
         hookCount: 1,
       },
       {
-        type: "dynamic:unmount:end",
+        type: "unmount:end",
         pluginId: "a",
         reason: "rollback",
         failures: [
-          { stage: "dynamic", pluginId: "a", hookIndex: 0, error: aRbErr },
+          { stage: "unmount", pluginId: "a", hookIndex: 0, error: aRbErr },
         ],
       },
     ]);
@@ -465,16 +473,21 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     });
 
     await host.boot([
-      defineStaticPlugin("core", (boot) => {
-        boot.provide(svc, { create: () => "ok" });
+      testPlugin("core", (boot) => {
+        boot.service(svc, { create: () => "ok" });
       }),
     ]);
     expect(host.phase()).toBe("booted");
     expect(host.use(svc)).toBe("ok");
 
-    const dyn = defineDynamicPlugin("dyn", () => {});
+    const dyn = testExtension("dyn", () => {});
     host.mount(dyn);
-    expect(host.mountedPlugins()).toEqual([dyn]);
+    expect(
+      host
+        .inspect()
+        .plugins.filter((p) => p.mounted)
+        .map((p) => p.pluginId),
+    ).toEqual([dyn.id]);
     await host.shutdown();
     expect(host.phase()).toBe("stopped");
 
@@ -494,9 +507,9 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     expect(hostNoSink.phase()).toBe("stopped");
   });
 
-  test("allows only pure inspection (phase, mountedPlugins, inspect) inside onEvent/onEventError and blocks use, tryUse, and mutations across all phases", async () => {
+  test("allows only pure inspection (phase, inspect) inside onEvent/onEventError and blocks use, tryUse, and mutations across all phases", async () => {
     const svc = defineService<string>("core:s");
-    const probeDyn = defineDynamicPlugin("probe", () => {});
+    const probeDyn = testExtension("probe", () => {});
     const asyncRejectChecks: Promise<unknown>[] = [];
     const checkedEvents: string[] = [];
     let onEventErrorChecked = false;
@@ -505,7 +518,7 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
       checkedEvents.push(eventType);
       // Pure inspection methods always succeed.
       const phase = host.phase();
-      const mounted = host.mountedPlugins();
+      const mounted = host.inspect().plugins;
       const snap = host.inspect();
       expect(snap.phase).toBe(phase);
       expect(Object.isFrozen(mounted)).toBe(true);
@@ -516,7 +529,7 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
       expectZeroError(() => host.tryUse(svc), "REENTRANT_OPERATION");
       expectZeroError(() => host.mount(probeDyn), "REENTRANT_OPERATION");
       expectZeroError(() => host.mountAll([probeDyn]), "REENTRANT_OPERATION");
-      expectZeroError(() => host.unmount(probeDyn), "REENTRANT_OPERATION");
+      expectZeroError(() => host.unmount({} as never), "REENTRANT_OPERATION");
 
       asyncRejectChecks.push(
         expectRejectZeroErrorNoSyncThrow(
@@ -549,8 +562,8 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     });
 
     const bootPromise = host.boot([
-      defineStaticPlugin("core", (boot) => {
-        boot.provide(svc, {
+      testPlugin("core", (boot) => {
+        boot.service(svc, {
           create: async (ctx) => {
             ctx.onStart(() => {});
             ctx.onStop(() => {});
@@ -564,10 +577,10 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     gate.resolve();
     await bootPromise;
 
-    const dyn = defineDynamicPlugin("dyn", () => {});
+    const dyn = testExtension("dyn", () => {});
     host.mount(dyn);
     await host.start();
-    host.unmount(dyn);
+    host.unmount(dyn.id);
     await host.shutdown();
 
     await Promise.all(asyncRejectChecks);
@@ -576,26 +589,26 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     expect(checkedEvents).toContain("boot:end");
     expect(checkedEvents).toContain("onEventError:boot:end");
     expect(checkedEvents).toContain("start:start");
-    expect(checkedEvents).toContain("static:start:start");
-    expect(checkedEvents).toContain("static:start:end");
+    expect(checkedEvents).toContain("start:unit:start");
+    expect(checkedEvents).toContain("start:unit:end");
     expect(checkedEvents).toContain("start:end");
-    expect(checkedEvents).toContain("static:stop:start");
-    expect(checkedEvents).toContain("static:stop:end");
-    expect(checkedEvents).toContain("dynamic:mount:start");
-    expect(checkedEvents).toContain("dynamic:mount:end");
-    expect(checkedEvents).toContain("dynamic:unmount:start");
-    expect(checkedEvents).toContain("static:dispose:start");
+    expect(checkedEvents).toContain("stop:unit:start");
+    expect(checkedEvents).toContain("stop:unit:end");
+    expect(checkedEvents).toContain("mount:start");
+    expect(checkedEvents).toContain("mount:end");
+    expect(checkedEvents).toContain("unmount:start");
+    expect(checkedEvents).toContain("dispose:unit:start");
     expect(checkedEvents).toContain("shutdown:end");
   });
 
-  test("snapshots staticPlugins before boot:start and pairs boot:start/boot:end on hostile array proxy", async () => {
+  test("snapshots plugins before boot:start and pairs boot:start/boot:end on hostile array proxy", async () => {
     const svcA = defineService<string>("core:a");
     const svcB = defineService<string>("core:b");
-    const pA = defineStaticPlugin("a", (boot) => {
-      boot.provide(svcA, { create: () => "a" });
+    const pA = testPlugin("a", (boot) => {
+      boot.service(svcA, { create: () => "a" });
     });
-    const pB = defineStaticPlugin("b", (boot) => {
-      boot.provide(svcB, { create: () => "b" });
+    const pB = testPlugin("b", (boot) => {
+      boot.service(svcB, { create: () => "b" });
     });
 
     // Mutating the caller's array inside onEvent("boot:start") must not change booted plugins.
@@ -617,22 +630,19 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
       pluginCount: 1,
     });
     const plan = events.find((e) => e.type === "boot:plan");
-    expect(plan?.type === "boot:plan" ? plan.staticPlugins : []).toEqual(["a"]);
+    expect(plan?.type === "boot:plan" ? plan.pluginIds : []).toEqual(["a"]);
     await host.shutdown();
 
     // Hostile array Proxy that throws on iteration still pairs boot:start with boot:end and stops cleanly.
     const proxyErr = new Error("proxy iter boom");
-    const hostileProxy = new Proxy(
-      [] as ReturnType<typeof defineStaticPlugin>[],
-      {
-        get(target, prop, receiver) {
-          if (prop === Symbol.iterator) {
-            throw proxyErr;
-          }
-          return Reflect.get(target, prop, receiver) as unknown;
-        },
+    const hostileProxy = new Proxy([] as ReturnType<typeof testPlugin>[], {
+      get(target, prop, receiver) {
+        if (prop === Symbol.iterator) {
+          throw proxyErr;
+        }
+        return Reflect.get(target, prop, receiver) as unknown;
       },
-    );
+    });
     const proxyEvents: HostEvent[] = [];
     const proxyHost = createHost({
       onEvent: (event) => {
@@ -655,7 +665,7 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     ]);
   });
 
-  test("deeply freezes failures on start:rollback:end and static:stop:end events", async () => {
+  test("deeply freezes failures on start:rollback:end and stop:unit:end events", async () => {
     const events: HostEvent[] = [];
     const host = createHost({
       onEvent: (e) => events.push(e),
@@ -663,8 +673,8 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
     const startBoom = new Error("start fail");
     const stopBoom = new Error("stop fail");
     await host.boot([
-      defineStaticPlugin("core", (boot) => {
-        boot.run("worker", {
+      testPlugin("core", (boot) => {
+        boot.task("worker", {
           execute: (ctx) => {
             ctx.onStart(() => {
               throw startBoom;
@@ -679,11 +689,11 @@ describe("layer1 host observer (onEvent / onEventError)", () => {
 
     await expectRejectCode(host.start(), "ROLLBACK_FAILED");
 
-    const stopEnd = events.find((e) => e.type === "static:stop:end");
+    const stopEnd = events.find((e) => e.type === "stop:unit:end");
     const rollbackEnd = events.find((e) => e.type === "start:rollback:end");
     expect(stopEnd).toBeDefined();
     expect(rollbackEnd).toBeDefined();
-    if (stopEnd?.type === "static:stop:end") {
+    if (stopEnd?.type === "stop:unit:end") {
       expect(stopEnd.reason).toBe("rollback");
       expect(Object.isFrozen(stopEnd.failures)).toBe(true);
       expect(Object.isFrozen(stopEnd.failures[0])).toBe(true);

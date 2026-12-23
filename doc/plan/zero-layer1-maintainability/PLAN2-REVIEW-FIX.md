@@ -30,7 +30,7 @@
 
 ### 1.2 R2-b 修复方案（联动去重）
 
-- 将 [host.ts](../../../packages/zero/src/layer1/host.ts#L293-L315) 中的 `staticPlugins` 快照与 `boot:start` 发射统一迁入 [static_runtime.ts](../../../packages/zero/src/layer1/static_runtime.ts#L340-L360) 的 `boot()`（与 `staticRuntime.start()` 发射 `start:start` 对称）：
+- 将 [host.ts](../../../packages/zero/src/layer1/host.ts#L293-L315) 中的 `staticPlugins` 快照与 `boot:start` 发射统一迁入 [static_runtime.ts](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/src/layer1/static_runtime.ts#L340-L360) 的 `boot()`（与 `staticRuntime.start()` 发射 `start:start` 对称）：
   - 在 `staticRuntime.boot()` 内单次调用 `assertArray(staticPlugins, "boot(staticPlugins)")`，捕获非数组或迭代器异常，在发射 `boot:start`（成功时 `pluginCount = snapshot.length`，失败时 `pluginCount = 0`）后再抛出。
   - `validateStaticPlugins` 直接接收已快照数组，不再二次复制。
   - `host.boot()` 去掉重复快照逻辑与 `void staticRuntime.dispose()`，统一经 `await staticRuntime.boot(staticPlugins)` 后发布 `stopped` / `booted` 与 `boot:end`。
@@ -52,12 +52,12 @@
 | 批次 | 清单项 | 目标文件 | 裁决 | 约束与理由 |
 | --- | --- | --- | --- | --- |
 | **P0** | R3 修复 + 统一停机结果准备与结算（§3.3） | [host.ts](../../../packages/zero/src/layer1/host.ts) | **实施** | 覆盖普通停机、启动抢占、回滚加入三条路径；保留 `throw undefined` 的失败语义与各路径直接事件编排，不引入回调协议 |
-| **P0** | R2-b 修复 + 静态插件数组单次防御性复制（§3.4） | [host.ts](../../../packages/zero/src/layer1/host.ts)、[static_runtime.ts](../../../packages/zero/src/layer1/static_runtime.ts) | **实施** | 一并消除二次拷贝与迭代器抛错同步收敛不一致 |
+| **P0** | R2-b 修复 + 静态插件数组单次防御性复制（§3.4） | [host.ts](../../../packages/zero/src/layer1/host.ts)、[static_runtime.ts](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/src/layer1/static_runtime.ts) | **实施** | 一并消除二次拷贝与迭代器抛错同步收敛不一致 |
 | **P0** | R1 / R2-a 基线对齐与测试补齐 | [PLAN2.md](./PLAN2.md)、测试套件 | **实施** | 明示方案 A 微任务跳数变化，补充异步钩子调用方取消测试与 R2/R3 专项回归测试 |
-| **P1** | 精简 `StaticStartOutcome` 与 `host.start` 失败分支（§3.2） | [static_runtime.ts](../../../packages/zero/src/layer1/static_runtime.ts)、[host.ts](../../../packages/zero/src/layer1/host.ts) | **实施** | `StaticStartOutcome` 仅保留 `{ ok: true } \| { ok: false; error: unknown }`，移除无调用方读取的 `hookThrew`/`hookError` 及 `host.ts` 的 `execThrew`/`execThrowError`；保留 `resolveUnitError(hookThrew, hookError)` 区分未抛错与 `throw undefined` |
+| **P1** | 精简 `StaticStartOutcome` 与 `host.start` 失败分支（§3.2） | [static_runtime.ts](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/src/layer1/static_runtime.ts)、[host.ts](../../../packages/zero/src/layer1/host.ts) | **实施** | `StaticStartOutcome` 仅保留 `{ ok: true } \| { ok: false; error: unknown }`，移除无调用方读取的 `hookThrew`/`hookError` 及 `host.ts` 的 `execThrew`/`execThrowError`；保留 `resolveUnitError(hookThrew, hookError)` 区分未抛错与 `throw undefined` |
 | **P1** | 移除 `shutdownInterrupted` 重复标志（§3.2） | [start_cancellation.ts](../../../packages/zero/src/layer1/start_cancellation.ts) | **实施** | 以 `shutdownAbortError !== null` 判定停机抢占；先写入 `shutdownAbortError` 再触发中止，保持同步监听器可观测与最终错误缓存 |
 | **P1** | 简化错误构造与解绑复用（§3.2） | [start_cancellation.ts](../../../packages/zero/src/layer1/start_cancellation.ts) | **实施** | 抽出停机中断错误构造辅助；简化 `buildSignalAbortError` 中恒等冗余的 `Object.is` 分支（直接 `hookThrew ? hookError : reasonResult.ok ? reasonResult.reason : undefined`，保留 `hasCause`）；`interruptByShutdown()` 保存 `controller` 后复用 `dispose()` 再中止 |
-| **P1** | `startUnitCount` 按需统计（§3.2） | [static_runtime.ts](../../../packages/zero/src/layer1/static_runtime.ts) | **实施** | 计数遍历放入 `if (emit)`；不影响 `enteredStopEntries` 记录与被动排空单元的逆序清理 |
+| **P1** | `startUnitCount` 按需统计（§3.2） | [static_runtime.ts](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/src/layer1/static_runtime.ts) | **实施** | 计数遍历放入 `if (emit)`；不影响 `enteredStopEntries` 记录与被动排空单元的逆序清理 |
 | **P2** | 移除重复类型 `ValidatedHostOptions`（§3.4） | [observer.ts](../../../packages/zero/src/layer1/observer.ts) | **实施** | 零外部引用且与 `HostOptions` 字段完全一致，兼容 `exactOptionalPropertyTypes`；保留单次属性读取与回调快照 |
 | **P2** | 提取 `runPreflight` 与 `runSyncMutation` 共同守卫（§3.4） | [phase.ts](../../../packages/zero/src/layer1/phase.ts) | **实施** | 提取内部 `assertCanEnter`，保持 `observer > phase > syncBusy` 优先级不变；保留 `runSyncRead` 嵌套只读与 `prevBusy` 恢复 |
 | **跳过** | 简化 `freezeDisposeFailure` 双静态分支（§3.4） | [errors.ts](../../../packages/zero/src/layer1/errors.ts#L176-L178) | **明确跳过** | `StaticStopFailure \| StaticDisposeFailure` 在严格 TS 下不会把 `{ stage: "stop" \| "static", ... }` 自动分配回两个判别成员；强行去三元需在内部重做 `stage` 收窄、使用 `as` 断言或变更公开联合类型，收益过低 |
@@ -77,7 +77,7 @@
 ### 批次 A：P0 行为修复与停机结算统一
 
 - [x] 在 [host.ts](../../../packages/zero/src/layer1/host.ts) 中抽离停机结算准备与结算辅助，使普通停机、启动抢占、回滚并发加入三条路径均在 `shutting_down` 且尚未清空 `inFlightShutdown` 时预构造停机错误，事件之后结算 Promise（修复 R3 + 完成 §3.3）。
-- [x] 将 `staticPlugins` 单次 `assertArray` 快照与 `boot:start` 发射收口到 [static_runtime.ts](../../../packages/zero/src/layer1/static_runtime.ts) 的 `boot()`，精简 [host.ts](../../../packages/zero/src/layer1/host.ts) 的 `boot()`（修复 R2-b + 完成 §3.4 数组单次复制）。
+- [x] 将 `staticPlugins` 单次 `assertArray` 快照与 `boot:start` 发射收口到 [static_runtime.ts](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/src/layer1/static_runtime.ts) 的 `boot()`，精简 [host.ts](../../../packages/zero/src/layer1/host.ts) 的 `boot()`（修复 R2-b + 完成 §3.4 数组单次复制）。
 - [x] 在 [host_shutdown_test.ts](../../../packages/zero/test/layer1/host_shutdown_test.ts) 补充 R3 回归用例：
   - 普通停机、启动抢占、回滚加入三种路径下，结束事件观察者篡改 `error.message` 均不影响最终 `DISPOSE_FAILED.message`，且保留原始 `cause` 引用与并发 Promise 同一性；
   - 错误对象 `message` getter 内重入 `host.shutdown()` 时宿主处于 `shutting_down` 并返回同一在途 Promise。
@@ -91,9 +91,9 @@
 
 ### 批次 B：P1 启动取消精简与 P2 局部去重
 
-- [x] 精简 [static_runtime.ts](../../../packages/zero/src/layer1/static_runtime.ts) 的 `StaticStartOutcome` 与 [host.ts](../../../packages/zero/src/layer1/host.ts) 的 `start()` 错误捕获分支，同步更新 [static_runtime_test.ts](../../../packages/zero/test/layer1/static_runtime_test.ts) 返回值断言。
+- [x] 精简 [static_runtime.ts](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/src/layer1/static_runtime.ts) 的 `StaticStartOutcome` 与 [host.ts](../../../packages/zero/src/layer1/host.ts) 的 `start()` 错误捕获分支，同步更新 [static_runtime_test.ts](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/test/layer1/static_runtime_test.ts) 返回值断言。
 - [x] 精简 [start_cancellation.ts](../../../packages/zero/src/layer1/start_cancellation.ts)：移除 `shutdownInterrupted`、抽出停机错误构造、简化 `buildSignalAbortError`、`interruptByShutdown()` 复用 `dispose()`，并补充同步监听器可观测性断言。
-- [x] 将 [static_runtime.ts](../../../packages/zero/src/layer1/static_runtime.ts) 中 `startUnitCount` 的计数遍历放入 `if (emit)`。
+- [x] 将 [static_runtime.ts](https://github.com/escyezi/uniz/blob/0ca17edc2fea49fd32ebb0d4f52801fa596b2f9b9e8b2dda778e35488dcfdcb4/packages/zero/src/layer1/static_runtime.ts) 中 `startUnitCount` 的计数遍历放入 `if (emit)`。
 - [x] 在 [observer.ts](../../../packages/zero/src/layer1/observer.ts) 中移除 `ValidatedHostOptions`，直接复用 `HostOptions`。
 - [x] 在 [phase.ts](../../../packages/zero/src/layer1/phase.ts) 中提取 `assertCanEnter` 与模块级 `isSyncMutationPhase` 供 `runPreflight` 与 `runSyncMutation` 复用。
 

@@ -1,25 +1,21 @@
+import { testPlugin, testExtension } from "../fixtures.ts";
 import { expect, test } from "bun:test";
-import {
-  createHost,
-  defineDynamicPlugin,
-  defineService,
-  defineStaticPlugin,
-} from "../../src/index.ts";
+import { createHost, defineService } from "../../src/index.ts";
 
 test("static callbacks cannot access runtime records or truncate the start queue via this", async () => {
   const host = createHost();
   const service = defineService<number>("value");
   const receivers: Record<string, unknown> = {};
   await host.boot([
-    defineStaticPlugin("core", function (this: unknown, boot) {
+    testPlugin("core", function (this: unknown, boot) {
       receivers.register = this;
-      boot.provide(service, {
+      boot.service(service, {
         create(this: unknown) {
           receivers.create = this;
           return 1;
         },
       });
-      boot.run("worker", {
+      boot.task("worker", {
         execute(this: unknown, ctx) {
           receivers.execute = this;
           ctx.onStart(function (this: unknown) {
@@ -55,7 +51,7 @@ test("static callbacks cannot access runtime records or truncate the start queue
 test("dynamic callbacks cannot rewrite the mounted id or access the cleanup stack via this", async () => {
   const host = createHost();
   const receivers: unknown[] = [];
-  const plugin = defineDynamicPlugin("original", function (this: unknown, ctx) {
+  const plugin = testExtension("original", function (this: unknown, ctx) {
     receivers.push(this);
     if (this && typeof this === "object") Reflect.set(this, "id", "changed");
     ctx.onDispose(function (this: unknown) {
@@ -64,9 +60,16 @@ test("dynamic callbacks cannot rewrite the mounted id or access the cleanup stac
   });
   await host.boot([]);
   host.mount(plugin);
-  const mounted = host.inspect().dynamicPlugins;
-  host.unmount(plugin);
+  const mounted = host.inspect().plugins;
+  host.unmount(plugin.id);
   await host.shutdown();
-  expect(mounted).toEqual([{ pluginId: "original", disposeHookCount: 1 }]);
+  expect(mounted).toEqual([
+    {
+      pluginId: "original",
+      removable: true,
+      mounted: true,
+      disposeHookCount: 1,
+    },
+  ]);
   expect(receivers).toStrictEqual([undefined, undefined]);
 });

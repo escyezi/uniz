@@ -1,8 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import {
-  defineDynamicPlugin,
-  defineStaticPlugin,
-} from "../../src/layer0/plugin.ts";
 import { defineService } from "../../src/layer0/service.ts";
 import {
   assertArray,
@@ -11,11 +7,10 @@ import {
   assertValidId,
   getThenMethod,
   readAbortSignalAborted,
-  validateDynamicPlugin,
+  validatePlugin,
   validateService,
   validateSignalOptions,
   validateSpec,
-  validateStaticPlugin,
 } from "../../src/layer1/validate.ts";
 import { expectZeroError } from "./test_helpers.ts";
 
@@ -38,24 +33,24 @@ describe("layer1 validate", () => {
       new Set(),
     ]) {
       const err = expectZeroError(
-        () => assertArray(invalid, "boot(staticPlugins)"),
+        () => assertArray(invalid, "boot(plugins)"),
         "INVALID_ARGUMENT",
       );
-      expect(err.message).toContain("boot(staticPlugins)");
-      expect(err.details).toEqual({ context: "boot(staticPlugins)" });
+      expect(err.message).toContain("boot(plugins)");
+      expect(err.details).toEqual({ context: "boot(plugins)" });
     }
   });
 
   test("assertValidId validates non-empty trimmed identifiers with structured field details", () => {
-    expect(assertValidId("seed-data", 'plugin "core" boot.run', "name")).toBe(
+    expect(assertValidId("seed-data", 'plugin "core" boot.task', "name")).toBe(
       "seed-data",
     );
     const err = expectZeroError(
-      () => assertValidId(" bad ", 'plugin "core" boot.run', "name"),
+      () => assertValidId(" bad ", 'plugin "core" boot.task', "name"),
       "INVALID_ARGUMENT",
     );
     expect(err.details).toEqual({
-      context: 'plugin "core" boot.run',
+      context: 'plugin "core" boot.task',
       field: "name",
     });
   });
@@ -105,88 +100,41 @@ describe("layer1 validate", () => {
     }
   });
 
-  test("validateStaticPlugin and validateDynamicPlugin snapshot fields once and reject invalid shapes", () => {
-    const staticPlugin = defineStaticPlugin("core", () => {});
-    const vs = validateStaticPlugin(staticPlugin);
-    expect(vs.ref).toBe(staticPlugin);
-    expect(vs.id).toBe("core");
-    expect(vs.fn).toBe(staticPlugin.register);
-
-    const dynamicPlugin = defineDynamicPlugin("feature", () => {});
-    const vd = validateDynamicPlugin(dynamicPlugin);
-    expect(vd.ref).toBe(dynamicPlugin);
-    expect(vd.id).toBe("feature");
-    expect(vd.fn).toBe(dynamicPlugin.mount);
-
-    let kindReads = 0;
-    let idReads = 0;
-    let fnReads = 0;
-    const registerFn = () => {};
-    const oneShotStatic = {
-      get kind() {
-        kindReads += 1;
-        return kindReads === 1 ? "static" : "dynamic";
-      },
+  test("validatePlugin captures register and ID once, ignores unrelated fields and rejects invalid shapes", () => {
+    const fn = () => {};
+    let ids = 0,
+      calls = 0;
+    const ref = {
       get id() {
-        idReads += 1;
-        return idReads === 1 ? "oneshot-static" : "";
+        ids++;
+        return "p";
       },
       get register() {
-        fnReads += 1;
-        return fnReads === 1 ? registerFn : null;
+        calls++;
+        return fn;
       },
-    };
-    const snappedStatic = validateStaticPlugin(oneShotStatic);
-    expect(snappedStatic.id).toBe("oneshot-static");
-    expect(snappedStatic.fn).toBe(registerFn);
-    expect([kindReads, idReads, fnReads]).toEqual([1, 1, 1]);
-
-    let dynKindReads = 0;
-    let dynIdReads = 0;
-    let dynFnReads = 0;
-    const mountFn = () => {};
-    const oneShotDynamic = {
       get kind() {
-        dynKindReads += 1;
-        return dynKindReads === 1 ? "dynamic" : "static";
-      },
-      get id() {
-        dynIdReads += 1;
-        return dynIdReads === 1 ? "oneshot-dyn" : "";
-      },
-      get mount() {
-        dynFnReads += 1;
-        return dynFnReads === 1 ? mountFn : null;
+        throw Error("unexpected field");
       },
     };
-    const snappedDynamic = validateDynamicPlugin(oneShotDynamic);
-    expect(snappedDynamic.id).toBe("oneshot-dyn");
-    expect(snappedDynamic.fn).toBe(mountFn);
-    expect([dynKindReads, dynIdReads, dynFnReads]).toEqual([1, 1, 1]);
-
+    const result = validatePlugin(ref);
+    expect(result.ref).toBe(ref);
+    expect(result.register).toBe(fn);
+    expect(result.id).toBe("p");
+    expect([ids, calls]).toEqual([1, 1]);
     for (const invalid of [
       null,
       undefined,
-      "p",
-      dynamicPlugin,
-      { id: "s", kind: "static", register: "nope" },
-      { id: " bad ", kind: "static", register: () => {} },
-    ]) {
-      expectZeroError(() => validateStaticPlugin(invalid), "INVALID_ARGUMENT");
-    }
-
-    for (const invalid of [
-      null,
-      undefined,
-      42,
-      staticPlugin,
-      { id: "d", kind: "dynamic", mount: null },
-      { id: "", kind: "dynamic", mount: () => {} },
-    ]) {
-      expectZeroError(() => validateDynamicPlugin(invalid), "INVALID_ARGUMENT");
-    }
+      "plugin",
+      [],
+      {},
+      { id: "", register: fn },
+      { id: " p", register: fn },
+      { id: "p", register: 4 },
+      { id: "p", mount: fn },
+    ])
+      expectZeroError(() => validatePlugin(invalid), "INVALID_ARGUMENT");
   });
-
   test("validateSpec snapshots plain/null-prototype deps once and rejects invalid specs or dep maps", () => {
     const svcA = defineService<string>("core:a");
     const svcB = defineService<number>("core:b");
@@ -196,7 +144,7 @@ describe("layer1 validate", () => {
     const omitted = validateSpec(
       { create: createFn },
       "create",
-      "provide",
+      "service",
       "unit",
     );
     expect(omitted.fn).toBe(createFn);
@@ -208,7 +156,7 @@ describe("layer1 validate", () => {
     const explicitEmpty = validateSpec(
       { deps: {}, optDeps: {}, execute: () => {} },
       "execute",
-      "run",
+      "task",
       "unit",
     );
     expect(explicitEmpty.deps).toEqual([]);
@@ -246,7 +194,7 @@ describe("layer1 validate", () => {
       },
     };
 
-    const validated = validateSpec(oneShotSpec, "execute", "run", "unit");
+    const validated = validateSpec(oneShotSpec, "execute", "task", "unit");
     nullProtoDeps.a = null;
     mutableOptDeps.b = null;
 
@@ -261,17 +209,17 @@ describe("layer1 validate", () => {
 
     // Rejects non-object specs and missing callback with proper grammar.
     expectZeroError(
-      () => validateSpec(null, "create", "provide", "ctx"),
+      () => validateSpec(null, "create", "service", "ctx"),
       "INVALID_ARGUMENT",
     );
     const missingCreate = expectZeroError(
-      () => validateSpec({}, "create", "provide", "ctx"),
+      () => validateSpec({}, "create", "service", "ctx"),
       "INVALID_ARGUMENT",
     );
     expect(missingCreate.message).toContain("a create function");
 
     const missingExec = expectZeroError(
-      () => validateSpec({}, "execute", "run", "ctx"),
+      () => validateSpec({}, "execute", "task", "ctx"),
       "INVALID_ARGUMENT",
     );
     expect(missingExec.message).toContain("an execute function");
@@ -296,7 +244,7 @@ describe("layer1 validate", () => {
           validateSpec(
             { deps: nonPlain, create: () => 1 },
             "create",
-            "provide",
+            "service",
             "ctx",
           ),
         "INVALID_ARGUMENT",
@@ -306,7 +254,7 @@ describe("layer1 validate", () => {
           validateSpec(
             { optDeps: nonPlain, execute: () => {} },
             "execute",
-            "run",
+            "task",
             "ctx",
           ),
         "INVALID_ARGUMENT",
@@ -319,7 +267,7 @@ describe("layer1 validate", () => {
         validateSpec(
           { deps: { bad: { id: "" } }, create: () => 1 },
           "create",
-          "provide",
+          "service",
           "ctx",
         ),
       "INVALID_ARGUMENT",

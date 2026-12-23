@@ -11,7 +11,7 @@
 
 ### 1.1 审查范围
 
-- 核对 Layer 0 钩子注册以及 Layer 1 启动、取消、回滚和停机的调用路径，重点检查跨微任务的阶段切换和生命周期事件。 [context.ts](../../../packages/zero/src/layer0/context.ts) · [host.ts](../../../packages/zero/src/layer1/host.ts) · [phase.ts](../../../packages/zero/src/layer1/phase.ts) · [static_runtime.ts](../../../packages/zero/src/layer1/static_runtime.ts) · [validate.ts](../../../packages/zero/src/layer1/validate.ts)
+- 核对 Layer 0 钩子注册以及 Layer 1 启动、取消、回滚和停机的调用路径，重点检查跨微任务的阶段切换和生命周期事件。 [context.ts](../../../packages/zero/src/layer0/context.ts) · [host.ts](../../../packages/zero/src/layer1/host.ts) · [phase.ts](../../../packages/zero/src/layer1/phase.ts) · [static_runtime.ts](https://github.com/escyezi/uniz/blob/4b18f2db1eb78e9a70e2fc4c2975c22aa3573c6f0ee11c2dddd58aa8c616eba2/packages/zero/src/layer1/static_runtime.ts) · [validate.ts](../../../packages/zero/src/layer1/validate.ts)
 - 对照启动与停机契约、前序审查结论，以及新增的启动测试和异步交错测试。 [PLAN.md §3.3](./PLAN.md#L217) · [REVIEW.md](./REVIEW.md) · [host_start_test.ts](../../../packages/zero/test/layer1/host_start_test.ts) · [async_interleaving_test.ts](../../../packages/zero/test/verification/async_interleaving/async_interleaving_test.ts)
 
 ### 1.2 审查基线与修复后验收
@@ -37,7 +37,7 @@
 | --- | --- | --- | --- | --- | --- |
 | **R2-01** | **Medium（P2）** | 状态转换 | [host.ts#L415-L427](../../../packages/zero/src/layer1/host.ts#L415-L427) · [phase.ts#L410-L416](../../../packages/zero/src/layer1/phase.ts#L410-L416) | 最后一次取消检查与切换到 `running` 之间仍有微任务窗口 | 已完成 |
 | **R2-02** | **Medium（P2）** | 信号传递 | [host.ts#L362-L368](../../../packages/zero/src/layer1/host.ts#L362-L368) · [validate.ts#L257-L285](../../../packages/zero/src/layer1/validate.ts#L257-L285) | 事件传播中断会漏掉真实取消，手动派发的事件会误触发取消 | 已完成 |
-| **R2-03** | **Low（P3）** | 钩子执行 | [static_runtime.ts#L520-L536](../../../packages/zero/src/layer1/static_runtime.ts#L520-L536) | `static:start:start` 的观察回调同步取消后，首个 `onStart` 仍执行 | 已完成 |
+| **R2-03** | **Low（P3）** | 钩子执行 | [static_runtime.ts#L520-L536](https://github.com/escyezi/uniz/blob/4b18f2db1eb78e9a70e2fc4c2975c22aa3573c6f0ee11c2dddd58aa8c616eba2/packages/zero/src/layer1/static_runtime.ts#L520-L536) | `static:start:start` 的观察回调同步取消后，首个 `onStart` 仍执行 | 已完成 |
 
 ---
 
@@ -163,7 +163,7 @@ await host.shutdown();
 
 **现象与影响**
 
-运行时在进入单元前检查取消，随后发出 `static:start:start`。观察回调可以同步调用外部控制器的 `abort()`。循环内的取消检查从第二个钩子开始，首个钩子因此仍会执行。即使最终回滚，已经执行的钩子也可能短暂打开监听或启动后台任务。 [static_runtime.ts#L495-L503](../../../packages/zero/src/layer1/static_runtime.ts#L495-L503) · [static_runtime.ts#L520-L536](../../../packages/zero/src/layer1/static_runtime.ts#L520-L536)
+运行时在进入单元前检查取消，随后发出 `static:start:start`。观察回调可以同步调用外部控制器的 `abort()`。循环内的取消检查从第二个钩子开始，首个钩子因此仍会执行。即使最终回滚，已经执行的钩子也可能短暂打开监听或启动后台任务。 [static_runtime.ts#L495-L503](https://github.com/escyezi/uniz/blob/4b18f2db1eb78e9a70e2fc4c2975c22aa3573c6f0ee11c2dddd58aa8c616eba2/packages/zero/src/layer1/static_runtime.ts#L495-L503) · [static_runtime.ts#L520-L536](https://github.com/escyezi/uniz/blob/4b18f2db1eb78e9a70e2fc4c2975c22aa3573c6f0ee11c2dddd58aa8c616eba2/packages/zero/src/layer1/static_runtime.ts#L520-L536)
 
 **复现**
 

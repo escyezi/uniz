@@ -1,16 +1,15 @@
+import { testPlugin, testExtension } from "../fixtures.ts";
 import { describe, expect, test } from "bun:test";
 import {
   type AutoKeyedRegistryDefinition,
-  type BootRegisterContext,
+  type Registrar,
   createDerived,
   createHost,
   createScopedList,
   createScopedMap,
-  defineDynamicPlugin,
   defineKeyedRegistry,
   defineListRegistry,
   defineService,
-  defineStaticPlugin,
   type DisposeScope,
   type KeyedRegistryDefinition,
   type MountContext,
@@ -508,7 +507,7 @@ describe("layer2/scoped ScopedList", () => {
 });
 
 describe("layer2/scoped declarative registries with Layer 1 Host", () => {
-  test("integrates auto-keyed, explicit-keyed, and list registries across static boot, dynamic mount/hot-swap/rollback, and shutdown", async () => {
+  test("integrates auto-keyed, explicit-keyed, and list registries across static boot, extension mount/hot-swap/rollback, and shutdown", async () => {
     interface Tool {
       readonly name: string;
       run(arg: string): string;
@@ -532,13 +531,13 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
 
     let indexBuildCount = 0;
 
-    const corePlugin = defineStaticPlugin("core", (boot) => {
+    const corePlugin = testPlugin("core", (boot) => {
       toolRegistry.attach(boot);
       counterRegistry.attach(boot);
       hookRegistry.attach(boot);
 
       // Business service consumes toolRegistry via standalone createDerived without managing registrations.
-      boot.provide(toolRuntimeService, {
+      boot.service(toolRuntimeService, {
         deps: { tools: toolRegistry.service },
         create: ({ deps: { tools } }) => {
           const sortedIndex = createDerived(tools, (reg) => {
@@ -569,8 +568,8 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
         },
       });
 
-      // Static plugin contributes built-in tool via native boot.run + deps.
-      boot.run("register-builtin-tools", {
+      // A boot unit contributes built-in tool via native boot.task + deps.
+      boot.task("register-builtin-tools", {
         deps: {
           tools: toolRegistry.service,
           hooks: hookRegistry.service,
@@ -622,8 +621,8 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
     expect(runtime.run("ping", "1")).toBe("[ping] pong:1");
     expect(indexBuildCount).toBe(1);
 
-    // Dynamic plugin contributes via 1-line helpers.
-    const memoV1 = defineDynamicPlugin("memo", (ctx) => {
+    // Extension contributes via 1-line helpers.
+    const memoV1 = testExtension("memo", (ctx) => {
       toolRegistry.register(ctx, {
         name: "memo_write",
         run: (arg) => `v1:${arg}`,
@@ -643,8 +642,8 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
     // Rebuilt once for the new version and memoized across subsequent calls.
     expect(indexBuildCount).toBe(2);
 
-    // Faulty dynamic plugin collides on "ping" after registering valid entries -> zero-leak rollback.
-    const faulty = defineDynamicPlugin("faulty", (ctx) => {
+    // Faulty extension collides on "ping" after registering valid entries -> zero-leak rollback.
+    const faulty = testExtension("faulty", (ctx) => {
       toolRegistry.register(ctx, {
         name: "ghost",
         run: () => "boo",
@@ -672,7 +671,7 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
     expect(hooks.values()).toEqual(["static:hook", "memo:v1"]);
 
     // Hot-swap memo v1 -> v2 under the same plugin id.
-    const memoV2 = defineDynamicPlugin("memo", (ctx) => {
+    const memoV2 = testExtension("memo", (ctx) => {
       toolRegistry.register(ctx, {
         name: "memo_write",
         run: (arg) => `v2:${arg}`,
@@ -681,7 +680,7 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
       hookRegistry.add(ctx, "memo:v2");
     });
 
-    expect(host.unmount(memoV1)).toBe(true);
+    expect(host.unmount(memoV1.id)).toBe(true);
     expect(tools.has("memo_write")).toBe(false);
     expect(counters.has("memo")).toBe(false);
     host.mount(memoV2);
@@ -701,15 +700,15 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
     const sharedRegistry = defineKeyedRegistry<string, string>("shared:items");
     const sharedList = defineListRegistry<string>("shared:list");
 
-    const basePlugin = defineStaticPlugin("base", (boot) => {
+    const basePlugin = testPlugin("base", (boot) => {
       sharedRegistry.attach(boot);
       sharedList.attach(boot);
     });
-    const pluginA = defineDynamicPlugin("a", (ctx) => {
+    const pluginA = testExtension("a", (ctx) => {
       sharedRegistry.register(ctx, "k", "host-1-only");
       sharedList.add(ctx, "from-host-1");
     });
-    const pluginB = defineDynamicPlugin("b", (ctx) => {
+    const pluginB = testExtension("b", (ctx) => {
       sharedRegistry.register(ctx, "k", "host-2-only");
       sharedList.add(ctx, "from-host-2");
     });
@@ -770,7 +769,7 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
 
     expect(() => autoReg.attach(null as never)).toThrow(TypeError);
     expect(() =>
-      autoReg.attach({ provide: "bad" } as unknown as BootRegisterContext),
+      autoReg.attach({ service: "bad" } as unknown as Registrar),
     ).toThrow(TypeError);
     expect(() => autoReg.use(null as never)).toThrow(TypeError);
     expect(() => keyedReg.use({ use: 123 } as unknown as MountContext)).toThrow(
@@ -778,13 +777,13 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
     );
     expect(() => listReg.add(null as never, "x")).toThrow(TypeError);
 
-    // Unattached registry fails with SERVICE_NOT_FOUND during dynamic mount.
+    // Unattached registry fails with SERVICE_NOT_FOUND during extension mount.
     const bareHost = createHost();
     await bareHost.boot([]);
     let notFoundErr: unknown;
     try {
       bareHost.mount(
-        defineDynamicPlugin("unattached", (ctx) => {
+        testExtension("unattached", (ctx) => {
           autoReg.register(ctx, { name: "x" });
         }),
       );
@@ -797,12 +796,12 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
     }
     await bareHost.shutdown();
 
-    // Verify revoked BootRegisterContext, AutoKeyedRegistry single-read scope, keyOf error before onDispose,
+    // Verify revoked Registrar, AutoKeyedRegistry single-read scope, keyOf error before onDispose,
     // and revoked MountContext rejection across all three registry types.
     const host = createHost();
-    let leakedBoot!: BootRegisterContext;
+    let leakedBoot!: Registrar;
     await host.boot([
-      defineStaticPlugin("reg", (boot) => {
+      testPlugin("reg", (boot) => {
         leakedBoot = boot;
         autoReg.attach(boot);
         keyedReg.attach(boot);
@@ -870,7 +869,7 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
     // Captured MountContext after mount returns rejects with CONTEXT_REVOKED across all registries and leaves state clean.
     let leakedCtx!: MountContext;
     host.mount(
-      defineDynamicPlugin("leaker", (ctx) => {
+      testExtension("leaker", (ctx) => {
         leakedCtx = ctx;
       }),
     );
@@ -913,7 +912,7 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
     let dupErr: unknown;
     try {
       await dupHost.boot([
-        defineStaticPlugin("p1", (boot) => {
+        testPlugin("p1", (boot) => {
           customExplicit.attach(boot);
           customExplicit.attach(boot);
         }),
@@ -929,7 +928,7 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
     // Custom label overrides registry id in diagnostics for both explicit and auto-keyed registries.
     const labelHost = createHost();
     await labelHost.boot([
-      defineStaticPlugin("core", (boot) => {
+      testPlugin("core", (boot) => {
         customExplicit.attach(boot);
         customAuto.attach(boot);
       }),
@@ -965,10 +964,10 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
     const bootFailure = new Error("late static failure");
     await expect(
       rollbackHost.boot([
-        defineStaticPlugin("base", (boot) => {
+        testPlugin("base", (boot) => {
           customExplicit.attach(boot);
           rollbackList.attach(boot);
-          boot.run("seed", {
+          boot.task("seed", {
             deps: {
               metrics: customExplicit.service,
               hooks: rollbackList.service,
@@ -982,7 +981,7 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
               expect(ctx.deps.hooks.size).toBe(1);
             },
           });
-          boot.run("boom", {
+          boot.task("boom", {
             deps: {
               metrics: customExplicit.service,
               hooks: rollbackList.service,
@@ -1011,11 +1010,11 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
 
     const host = createHost();
     await host.boot([
-      defineStaticPlugin("batch:core", (boot) => {
+      testPlugin("batch:core", (boot) => {
         keyedReg.attach(boot);
         autoReg.attach(boot);
         listReg.attach(boot);
-        boot.run("seed-baseline", {
+        boot.task("seed-baseline", {
           deps: {
             keyed: keyedReg.service,
             auto: autoReg.service,
@@ -1030,12 +1029,12 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
       }),
     ]);
 
-    const p1 = defineDynamicPlugin("p1", (ctx) => {
+    const p1 = testExtension("p1", (ctx) => {
       keyedReg.register(ctx, "shared", 1);
       autoReg.register(ctx, { name: "p1-tool" });
       listReg.add(ctx, "p1-hook");
     });
-    const p2 = defineDynamicPlugin("p2", (ctx) => {
+    const p2 = testExtension("p2", (ctx) => {
       keyedReg.register(ctx, "p2-only", 2);
       autoReg.register(ctx, { name: "p2-tool" });
       listReg.add(ctx, "p2-hook");
@@ -1063,7 +1062,12 @@ describe("layer2/scoped declarative registries with Layer 1 Host", () => {
     expect(keyed.keys()).toEqual(["base"]);
     expect(auto.keys()).toEqual(["base-tool"]);
     expect(list.values()).toEqual(["base-hook"]);
-    expect(host.mountedPlugins()).toEqual([]);
+    expect(
+      host
+        .inspect()
+        .plugins.filter((p) => p.mounted)
+        .map((p) => p.pluginId),
+    ).toEqual([]);
 
     await host.shutdown();
   });
@@ -1081,7 +1085,7 @@ describe("layer2/scoped GC reclamation", () => {
     });
     const host = createHost();
     await host.boot([
-      defineStaticPlugin("gc:core", (boot) => {
+      testPlugin("gc:core", (boot) => {
         toolReg.attach(boot);
       }),
     ]);
@@ -1105,7 +1109,7 @@ describe("layer2/scoped GC reclamation", () => {
         name: "hot-tool",
         buf: new Uint8Array(16 * 1024),
       };
-      const plugin = defineDynamicPlugin("gc:dyn", (ctx) => {
+      const plugin = testExtension("gc:dyn", (ctx) => {
         toolReg.register(ctx, payload);
       });
       host.mount(plugin);
@@ -1116,7 +1120,7 @@ describe("layer2/scoped GC reclamation", () => {
         refs.push(trackRef(`raw:${index}`, payload));
         refs.push(trackRef(`derived:${index}`, val));
       }
-      expect(host.unmount(plugin)).toBe(true);
+      expect(host.unmount(plugin.id)).toBe(true);
     };
 
     for (let i = 0; i < 1000; i++) {

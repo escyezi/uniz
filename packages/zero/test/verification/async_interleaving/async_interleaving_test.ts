@@ -1,10 +1,9 @@
+import { testPlugin, testExtension } from "../../fixtures.ts";
+import type { PluginDefinition } from "../../../src/index.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   createHost,
-  defineDynamicPlugin,
   defineService,
-  defineStaticPlugin,
-  type DynamicPluginDefinition,
   type Host,
   type ServiceDefinition,
 } from "../../../src/index.ts";
@@ -66,10 +65,15 @@ function createRejectedPromise(
 async function probeBootingHost<T>(
   host: Host,
   service: ServiceDefinition<T>,
-  dynamic: DynamicPluginDefinition,
+  dynamic: PluginDefinition,
 ): Promise<void> {
   expect(host.phase()).toBe("booting");
-  expect(host.mountedPlugins()).toEqual([]);
+  expect(
+    host
+      .inspect()
+      .plugins.filter((p) => p.mounted)
+      .map((p) => p.pluginId),
+  ).toEqual([]);
   expect(host.inspect().phase).toBe("booting");
 
   await expectRejectZeroErrorNoSyncThrow(() => host.boot([]), "INVALID_PHASE");
@@ -81,7 +85,7 @@ async function probeBootingHost<T>(
   for (const operation of [
     () => host.mount(dynamic),
     () => host.mountAll([dynamic]),
-    () => host.unmount(dynamic),
+    () => host.unmount({} as never),
     () => host.use(service),
     () => host.tryUse(service),
   ]) {
@@ -113,8 +117,8 @@ describe("layer1 deterministic async interleaving", () => {
     const host = createHost();
 
     const bootPromise = host.boot([
-      defineStaticPlugin("sync-success", (boot) => {
-        boot.provide(service, {
+      testPlugin("sync-success", (boot) => {
+        boot.service(service, {
           create: (ctx) => {
             queueMicrotask(() => {
               try {
@@ -126,7 +130,7 @@ describe("layer1 deterministic async interleaving", () => {
             return "value";
           },
         });
-        boot.run("sync-run", {
+        boot.task("sync-run", {
           deps: { service },
           execute: (ctx) => {
             queueMicrotask(() => {
@@ -155,7 +159,7 @@ describe("layer1 deterministic async interleaving", () => {
   });
 
   test("revokes synchronous create and execute scopes when callbacks throw", async () => {
-    for (const kind of ["provide", "run"] as const) {
+    for (const kind of ["service", "task"] as const) {
       const service = defineService<string>(`async:sync-throw:${kind}`);
       const primary = new Error(`${kind} failed`);
       const errors: unknown[] = [];
@@ -174,11 +178,11 @@ describe("layer1 deterministic async interleaving", () => {
       };
 
       const bootPromise = host.boot([
-        defineStaticPlugin(`sync-throw-${kind}`, (boot) => {
-          if (kind === "provide") {
-            boot.provide(service, { create: callback });
+        testPlugin(`sync-throw-${kind}`, (boot) => {
+          if (kind === "service") {
+            boot.service(service, { create: callback });
           } else {
-            boot.run("sync-throw-run", { execute: callback });
+            boot.task("sync-throw-run", { execute: callback });
           }
         }),
       ]);
@@ -202,16 +206,16 @@ describe("layer1 deterministic async interleaving", () => {
     const host = createHost();
 
     const bootPromise = host.boot([
-      defineStaticPlugin("async-success", (boot) => {
-        boot.provide(service, {
+      testPlugin("async-success", (boot) => {
+        boot.service(service, {
           create: async (ctx) => {
             ctx.onDispose(() => {
-              disposalOrder.push("provide:before");
+              disposalOrder.push("service:before");
             });
             lateRegistrations.push(() => ctx.onDispose(() => {}));
             await provideGate.promise;
             ctx.onDispose(() => {
-              disposalOrder.push("provide:after");
+              disposalOrder.push("service:after");
             });
             queueMicrotask(() =>
               lateRegistrations.push(() => ctx.onDispose(() => {})),
@@ -219,7 +223,7 @@ describe("layer1 deterministic async interleaving", () => {
             return "value";
           },
         });
-        boot.run("async-run", {
+        boot.task("async-run", {
           deps: { service },
           execute: async (ctx) => {
             ctx.onDispose(() => {
@@ -252,8 +256,8 @@ describe("layer1 deterministic async interleaving", () => {
     expect(disposalOrder).toEqual([
       "run:after",
       "run:before",
-      "provide:after",
-      "provide:before",
+      "service:after",
+      "service:before",
     ]);
   });
 
@@ -267,8 +271,8 @@ describe("layer1 deterministic async interleaving", () => {
     const host = createHost();
 
     const bootPromise = host.boot([
-      defineStaticPlugin("async-failure", (boot) => {
-        boot.provide(service, {
+      testPlugin("async-failure", (boot) => {
+        boot.service(service, {
           create: async (ctx) => {
             registerLate = () => ctx.onDispose(() => {});
             ctx.onDispose(() => {
@@ -315,8 +319,8 @@ describe("layer1 deterministic async interleaving", () => {
       const host = createHost();
 
       const bootPromise = host.boot([
-        defineStaticPlugin(`thenable-${mode}`, (boot) => {
-          boot.provide(service, {
+        testPlugin(`thenable-${mode}`, (boot) => {
+          boot.service(service, {
             create: (ctx) => {
               registerLate = () => ctx.onDispose(() => {});
               ctx.onDispose(() => {
@@ -358,8 +362,8 @@ describe("layer1 deterministic async interleaving", () => {
       const host = createHost();
 
       const bootPromise = host.boot([
-        defineStaticPlugin(`thenable-reject-${mode}`, (boot) => {
-          boot.provide(service, {
+        testPlugin(`thenable-reject-${mode}`, (boot) => {
+          boot.service(service, {
             create: (ctx) => {
               registerLate = () => ctx.onDispose(() => {});
               ctx.onDispose(() => {
@@ -391,12 +395,12 @@ describe("layer1 deterministic async interleaving", () => {
 
   test("gates every public operation while async boot is suspended", async () => {
     const service = defineService<string>("async:boot-probe");
-    const dynamic = defineDynamicPlugin("boot-probe-dynamic", () => {});
+    const dynamic = testExtension("boot-probe-dynamic", () => {});
     const gate = createDeferred();
     const host = createHost();
     const bootPromise = host.boot([
-      defineStaticPlugin("boot-probe", (boot) => {
-        boot.provide(service, {
+      testPlugin("boot-probe", (boot) => {
+        boot.service(service, {
           create: async () => {
             await gate.promise;
             return "ready";
@@ -411,13 +415,18 @@ describe("layer1 deterministic async interleaving", () => {
     expect(host.phase()).toBe("booted");
     expect(host.use(service)).toBe("ready");
     host.mount(dynamic);
-    expect(host.mountedPlugins()).toEqual([dynamic]);
+    expect(
+      host
+        .inspect()
+        .plugins.filter((p) => p.mounted)
+        .map((p) => p.pluginId),
+    ).toEqual([dynamic.id]);
     await host.shutdown();
   });
 
   test("gates every public operation while async boot rollback is suspended", async () => {
     const service = defineService<string>("async:rollback-probe");
-    const dynamic = defineDynamicPlugin("rollback-probe-dynamic", () => {});
+    const dynamic = testExtension("rollback-probe-dynamic", () => {});
     const failureGate = createDeferred();
     const rollbackGate = createDeferred();
     const primary = new Error("boot execution failed");
@@ -425,8 +434,8 @@ describe("layer1 deterministic async interleaving", () => {
     const host = createHost();
 
     const bootPromise = host.boot([
-      defineStaticPlugin("rollback-probe", (boot) => {
-        boot.provide(service, {
+      testPlugin("rollback-probe", (boot) => {
+        boot.service(service, {
           create: (ctx) => {
             ctx.onDispose(async () => {
               rollbackStarted = true;
@@ -435,7 +444,7 @@ describe("layer1 deterministic async interleaving", () => {
             return "value";
           },
         });
-        boot.run("fail-after-provide", {
+        boot.task("fail-after-service", {
           deps: { service },
           execute: async () => {
             await failureGate.promise;
@@ -459,11 +468,11 @@ describe("layer1 deterministic async interleaving", () => {
 
   test("keeps the Promise contract for a fully synchronous boot", async () => {
     const service = defineService<string>("async:sync-boot");
-    const dynamic = defineDynamicPlugin("sync-boot-dynamic", () => {});
+    const dynamic = testExtension("sync-boot-dynamic", () => {});
     const host = createHost();
     const bootPromise = host.boot([
-      defineStaticPlugin("sync-boot", (boot) => {
-        boot.provide(service, { create: () => "value" });
+      testPlugin("sync-boot", (boot) => {
+        boot.service(service, { create: () => "value" });
       }),
     ]);
 
@@ -483,7 +492,7 @@ describe("layer1 deterministic async interleaving", () => {
     expect(host.phase()).toBe("stopped");
   });
 
-  test("shares shutdown immediately when no static hooks exist", async () => {
+  test("shares shutdown immediately when no unit hooks exist", async () => {
     const host = createHost();
     await host.boot([]);
 
@@ -496,28 +505,33 @@ describe("layer1 deterministic async interleaving", () => {
     await host.shutdown();
   });
 
-  test("probes every dynamic cleanup position during shutdown phase 1", async () => {
+  test("probes every extension cleanup position during shutdown phase 1", async () => {
     const host = createHost();
     await host.boot([]);
-    const extra = defineDynamicPlugin("shutdown-extra", () => {});
+    const extra = testExtension("shutdown-extra", () => {});
     const service = defineService<string>("async:shutdown-unprovided");
     const nested: Promise<void>[] = [];
-    const mountedSnapshots: Array<readonly DynamicPluginDefinition[]> = [];
+    const mountedSnapshots: Array<readonly string[]> = [];
     const phases: string[] = [];
     const events: string[] = [];
     const invalidPhaseCodes: string[] = [];
 
-    const makeDynamic = (id: string): DynamicPluginDefinition =>
-      defineDynamicPlugin(id, (ctx) => {
+    const makeDynamic = (id: string): PluginDefinition =>
+      testExtension(id, (ctx) => {
         ctx.onDispose(() => {
           events.push(id);
           phases.push(host.phase());
-          mountedSnapshots.push(host.mountedPlugins());
+          mountedSnapshots.push(
+            host
+              .inspect()
+              .plugins.filter((p) => p.mounted)
+              .map((p) => p.pluginId),
+          );
           nested.push(host.shutdown());
           for (const operation of [
             () => host.mount(extra),
             () => host.mountAll([extra]),
-            () => host.unmount(extra),
+            () => host.unmount({} as never),
             () => host.use(service),
             () => host.tryUse(service),
           ]) {
@@ -536,7 +550,7 @@ describe("layer1 deterministic async interleaving", () => {
     expect(host.phase()).toBe("shutting_down");
     expect(events).toEqual(["shutdown-d3", "shutdown-d2", "shutdown-d1"]);
     expect(phases).toEqual(["shutting_down", "shutting_down", "shutting_down"]);
-    expect(mountedSnapshots).toEqual([[d1, d2], [d1], []]);
+    expect(mountedSnapshots).toEqual([[d1.id, d2.id], [d1.id], []]);
     expect(nested.length).toBe(3);
     for (const promise of nested) {
       expect(promise).toBe(outer);
@@ -547,7 +561,7 @@ describe("layer1 deterministic async interleaving", () => {
     expect(host.phase()).toBe("stopped");
   });
 
-  test("holds one unsettled shutdown Promise through every static hook position", async () => {
+  test("holds one unsettled shutdown Promise through every unit hook position", async () => {
     const host = createHost();
     const gates = {
       s1: createDeferred(),
@@ -558,9 +572,9 @@ describe("layer1 deterministic async interleaving", () => {
     const nested: Promise<void>[] = [];
 
     await host.boot([
-      defineStaticPlugin("static-shutdown", (boot) => {
+      testPlugin("static-shutdown", (boot) => {
         for (const id of ["s1", "s2", "s3"] as const) {
-          boot.run(id, {
+          boot.task(id, {
             execute: (ctx) => {
               ctx.onDispose(async () => {
                 events.push(`${id}:sync`);
@@ -624,8 +638,8 @@ describe("layer1 deterministic async interleaving", () => {
     let nested: Promise<void> | undefined;
     const host = createHost();
     await host.boot([
-      defineStaticPlugin("failed-shutdown", (boot) => {
-        boot.run("failed-shutdown-run", {
+      testPlugin("failed-shutdown", (boot) => {
+        boot.task("failed-shutdown-run", {
           execute: (ctx) => {
             ctx.onDispose(async () => {
               nested = host.shutdown();
@@ -662,21 +676,21 @@ describe("layer1 deterministic async interleaving", () => {
     await host.shutdown();
   });
 
-  test("starts independent static units strictly serially", async () => {
+  test("starts independent boot units strictly serially", async () => {
     const firstGate = createDeferred();
     const secondGate = createDeferred();
     const events: string[] = [];
     const host = createHost();
     const bootPromise = host.boot([
-      defineStaticPlugin("serial-boot", (boot) => {
-        boot.run("first", {
+      testPlugin("serial-boot", (boot) => {
+        boot.task("first", {
           execute: async () => {
             events.push("first:start");
             await firstGate.promise;
             events.push("first:end");
           },
         });
-        boot.run("second", {
+        boot.task("second", {
           execute: async () => {
             events.push("second:start");
             await secondGate.promise;
@@ -702,7 +716,7 @@ describe("layer1 deterministic async interleaving", () => {
     await host.shutdown();
   });
 
-  test("runs static cleanup serially within and across units", async () => {
+  test("runs unit cleanup serially within and across units", async () => {
     const gates = {
       "u1:h0": createDeferred(),
       "u1:h1": createDeferred(),
@@ -717,15 +731,15 @@ describe("layer1 deterministic async interleaving", () => {
     };
     const host = createHost();
     await host.boot([
-      defineStaticPlugin("serial-dispose", (boot) => {
-        boot.run("u1", {
+      testPlugin("serial-dispose", (boot) => {
+        boot.task("u1", {
           execute: (ctx) => {
             ctx.onDispose(gatedHook("u1:h0"));
             ctx.onDispose(gatedHook("u1:h1"));
             ctx.onDispose(gatedHook("u1:h2"));
           },
         });
-        boot.run("u2", {
+        boot.task("u2", {
           execute: (ctx) => {
             ctx.onDispose(gatedHook("u2:h0"));
           },
@@ -786,7 +800,7 @@ describe("layer1 deterministic async interleaving", () => {
         if (operation === "register") {
           await expectRejectCode(
             host.boot([
-              defineStaticPlugin(`reject-${mode}`, (() =>
+              testPlugin(`reject-${mode}`, (() =>
                 createRejectedPromise(mode, error)) as unknown as () => void),
             ]),
             "ASYNC_NOT_SUPPORTED",
@@ -800,30 +814,37 @@ describe("layer1 deterministic async interleaving", () => {
           expectZeroError(
             () =>
               host.mount(
-                defineDynamicPlugin(`reject-${mode}`, (() =>
+                testExtension(`reject-${mode}`, (() =>
                   createRejectedPromise(mode, error)) as unknown as () => void),
               ),
             "ASYNC_NOT_SUPPORTED",
           );
-          expect(host.mountedPlugins()).toEqual([]);
+          expect(
+            host
+              .inspect()
+              .plugins.filter((p) => p.mounted)
+              .map((p) => p.pluginId),
+          ).toEqual([]);
         } else {
-          const dynamic = defineDynamicPlugin(
-            `reject-dispose-${mode}`,
-            (ctx) => {
-              ctx.onDispose((() =>
-                createRejectedPromise(mode, error)) as unknown as () => void);
-            },
-          );
+          const dynamic = testExtension(`reject-dispose-${mode}`, (ctx) => {
+            ctx.onDispose((() =>
+              createRejectedPromise(mode, error)) as unknown as () => void);
+          });
           host.mount(dynamic);
           const disposeError = expectZeroError(
-            () => host.unmount(dynamic),
+            () => host.unmount(dynamic.id),
             "DISPOSE_FAILED",
           );
           expect(disposeError.details?.failures.length).toBe(1);
           expectZeroError(() => {
             throw disposeError.details?.failures[0]!.error;
           }, "ASYNC_NOT_SUPPORTED");
-          expect(host.mountedPlugins()).toEqual([]);
+          expect(
+            host
+              .inspect()
+              .plugins.filter((p) => p.mounted)
+              .map((p) => p.pluginId),
+          ).toEqual([]);
         }
         expect(host.phase()).toBe("booted");
         await host.shutdown();
@@ -834,15 +855,15 @@ describe("layer1 deterministic async interleaving", () => {
   test("interleaves start() with concurrent shutdown() across async gates, sync microtask gaps, and dirty rollback without unhandled rejections", async () => {
     // 1. Concurrent probes and shutdown() interruption while async onStart is suspended.
     const svc = defineService<string>("async:start-interleave");
-    const dynamic = defineDynamicPlugin("start-interleave-dyn", () => {});
+    const dynamic = testExtension("start-interleave-dyn", () => {});
     const hookGate = createDeferred();
     const stopGate = createDeferred();
     const events: string[] = [];
     const host = createHost();
 
     await host.boot([
-      defineStaticPlugin("core", (boot) => {
-        boot.provide(svc, {
+      testPlugin("core", (boot) => {
+        boot.service(svc, {
           create: (ctx) => {
             ctx.onStart(async (signal) => {
               events.push("start:u1:enter");
@@ -860,7 +881,7 @@ describe("layer1 deterministic async interleaving", () => {
             return "live";
           },
         });
-        boot.run("u2", {
+        boot.task("u2", {
           deps: { svc },
           execute: (ctx) => {
             ctx.onStart(() => {
@@ -910,8 +931,8 @@ describe("layer1 deterministic async interleaving", () => {
     const syncHost = createHost();
     const syncEvents: string[] = [];
     await syncHost.boot([
-      defineStaticPlugin("sync", (boot) => {
-        boot.run("u", {
+      testPlugin("sync", (boot) => {
+        boot.task("u", {
           execute: (ctx) => {
             ctx.onStart(() => {
               syncEvents.push("start");
@@ -935,8 +956,8 @@ describe("layer1 deterministic async interleaving", () => {
     // 3. Dirty start() rollback with zero shutdown() callers leaves zero unhandled rejections.
     const dirtyHost = createHost();
     await dirtyHost.boot([
-      defineStaticPlugin("dirty", (boot) => {
-        boot.run("u", {
+      testPlugin("dirty", (boot) => {
+        boot.task("u", {
           execute: (ctx) => {
             ctx.onStart(async () => {
               await Promise.resolve();

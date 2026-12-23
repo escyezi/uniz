@@ -1,8 +1,8 @@
+import { testPlugin } from "../fixtures.ts";
 import { describe, expect, test } from "bun:test";
 import {
   createHost,
   defineService,
-  defineStaticPlugin,
   type HostEvent,
   ZeroError,
 } from "../../src/index.ts";
@@ -24,8 +24,8 @@ describe("layer1 host start concurrent shutdown preemption and rollback joining"
       const stopFail = new Error("stop fail");
 
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("u1", {
+        testPlugin("core", (boot) => {
+          boot.task("u1", {
             execute: (ctx) => {
               ctx.onStart(async (sig) => {
                 await new Promise<void>((resolve) => {
@@ -41,7 +41,7 @@ describe("layer1 host start concurrent shutdown preemption and rollback joining"
               });
             },
           });
-          boot.run("u2", {
+          boot.task("u2", {
             execute: (ctx) => {
               ctx.onStart(() => {
                 throw new Error("u2 must never start");
@@ -80,19 +80,19 @@ describe("layer1 host start concurrent shutdown preemption and rollback joining"
       expect(startSettledPhase).toBe("stopped");
       expect(shutdownSettledPhase).toBe("stopped");
 
-      const unitEnd = events.find((e) => e.type === "static:start:end");
+      const unitEnd = events.find((e) => e.type === "start:unit:end");
       expect(unitEnd).toEqual({
-        type: "static:start:end",
+        type: "start:unit:end",
         unit: {
-          kind: "run",
+          kind: "task",
           pluginId: "core",
-          runName: "u1",
-          label: 'boot.run "u1" (plugin "core")',
+          taskName: "u1",
+          label: 'r.task "u1" (plugin "core")',
         },
         ok: false,
         error: sErr,
       });
-      if (unitEnd?.type === "static:start:end" && !unitEnd.ok) {
+      if (unitEnd?.type === "start:unit:end" && !unitEnd.ok) {
         expect(unitEnd.error).toBe(sErr);
       }
 
@@ -106,9 +106,9 @@ describe("layer1 host start concurrent shutdown preemption and rollback joining"
             {
               stage: "stop",
               pluginId: "core",
-              unitKind: "run",
-              runName: "u1",
-              unitLabel: 'boot.run "u1" (plugin "core")',
+              unitKind: "task",
+              taskName: "u1",
+              unitLabel: 'r.task "u1" (plugin "core")',
               hookIndex: 0,
               error: stopFail,
             },
@@ -124,8 +124,8 @@ describe("layer1 host start concurrent shutdown preemption and rollback joining"
       const host = createHost({ onEvent: (e) => events.push(e) });
       const gate = createDeferred();
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("u", {
+        testPlugin("core", (boot) => {
+          boot.task("u", {
             execute: (ctx) => {
               ctx.onStart(async () => {
                 await gate.promise;
@@ -143,7 +143,7 @@ describe("layer1 host start concurrent shutdown preemption and rollback joining"
       expect("cause" in err).toBe(true);
       expect(err.cause).toBeUndefined();
       await shutdownP;
-      expectFailedEventError(events, "static:start:end", err);
+      expectFailedEventError(events, "start:unit:end", err);
       expectFailedEventError(events, "start:end", err);
     });
   });
@@ -155,8 +155,8 @@ describe("layer1 host start concurrent shutdown preemption and rollback joining"
       const selfBoom = new Error("self shutdown throw");
       let innerShutdownP: Promise<void> | undefined;
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("self", {
+        testPlugin("core", (boot) => {
+          boot.task("self", {
             execute: (ctx) => {
               ctx.onStart(() => {
                 innerShutdownP = host.shutdown();
@@ -171,7 +171,7 @@ describe("layer1 host start concurrent shutdown preemption and rollback joining"
       expect(err.details).toEqual({ reason: "shutdown" });
       expect(err.cause).toBe(selfBoom);
       await innerShutdownP!;
-      expectFailedEventError(events, "static:start:end", err);
+      expectFailedEventError(events, "start:unit:end", err);
       expectFailedEventError(events, "start:end", err);
       expect(events.some((e) => e.type === "start:rollback:start")).toBe(false);
       expect(events.some((e) => e.type === "shutdown:start")).toBe(true);
@@ -185,8 +185,8 @@ describe("layer1 host start concurrent shutdown preemption and rollback joining"
       const host = createHost({ onEvent: (e) => events.push(e) });
       const log: string[] = [];
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("sync-unit", {
+        testPlugin("core", (boot) => {
+          boot.task("sync-unit", {
             execute: (ctx) => {
               ctx.onStart(() => {
                 log.push("start");
@@ -219,8 +219,8 @@ describe("layer1 host start concurrent shutdown preemption and rollback joining"
       const host = createHost({ onEvent: (e) => events.push(e) });
       const bizErr = new Error("sync business failure");
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("sync-throw", {
+        testPlugin("core", (boot) => {
+          boot.task("sync-throw", {
             execute: (ctx) => {
               ctx.onStart(() => {
                 throw bizErr;
@@ -237,7 +237,7 @@ describe("layer1 host start concurrent shutdown preemption and rollback joining"
       expect(err.details).toEqual({ reason: "shutdown" });
       expect(err.cause).toBe(bizErr);
       await shutdownP;
-      expectFailedEventError(events, "static:start:end", bizErr);
+      expectFailedEventError(events, "start:unit:end", bizErr);
       expectFailedEventError(events, "start:end", err);
       expect(events.some((e) => e.type === "shutdown:start")).toBe(true);
       expect(host.phase()).toBe("stopped");
@@ -251,8 +251,8 @@ describe("layer1 host start concurrent shutdown preemption and rollback joining"
       const bizErr = new Error("sync business error");
       const log: string[] = [];
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("sync-throw", {
+        testPlugin("core", (boot) => {
+          boot.task("sync-throw", {
             execute: (ctx) => {
               ctx.onStart(() => {
                 throw bizErr;
@@ -292,8 +292,8 @@ describe("layer1 host start concurrent shutdown preemption and rollback joining"
       const host = createHost({ onEvent: (e) => events.push(e) });
       const primary = new Error("primary-1");
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("u", {
+        testPlugin("core", (boot) => {
+          boot.task("u", {
             execute: (ctx) => {
               ctx.onStart(async () => {
                 await Promise.resolve();
@@ -331,8 +331,8 @@ describe("layer1 host start concurrent shutdown preemption and rollback joining"
       const primary = new Error("primary-2");
       const stopFail = new Error("stop-fail-2");
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("u", {
+        testPlugin("core", (boot) => {
+          boot.task("u", {
             execute: (ctx) => {
               ctx.onStart(async () => {
                 await Promise.resolve();
@@ -377,8 +377,8 @@ describe("layer1 host start concurrent shutdown preemption and rollback joining"
       let receivedStartStopSig: AbortSignal | undefined;
       const host1 = createHost();
       await host1.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("u", {
+        testPlugin("core", (boot) => {
+          boot.task("u", {
             execute: (ctx) => {
               ctx.onStart(async () => {
                 await startGate.promise;
@@ -406,8 +406,8 @@ describe("layer1 host start concurrent shutdown preemption and rollback joining"
       let receivedRunStopSig: AbortSignal | undefined;
       const host2 = createHost();
       await host2.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.run("u", {
+        testPlugin("core", (boot) => {
+          boot.task("u", {
             execute: (ctx) => {
               ctx.onStop(async (sig) => {
                 receivedRunStopSig = sig;
@@ -437,8 +437,8 @@ describe("layer1 host start concurrent shutdown preemption and rollback joining"
 
       const host = createHost();
       await host.boot([
-        defineStaticPlugin("core", (boot) => {
-          boot.provide(svc, {
+        testPlugin("core", (boot) => {
+          boot.service(svc, {
             create: (ctx) => {
               ctx.onStart((signal) => {
                 const onAbort = (): void => {

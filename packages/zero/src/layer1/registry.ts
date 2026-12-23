@@ -3,10 +3,10 @@ import { createDuplicateServiceError, ZeroError } from "./errors.ts";
 import type { ServiceSnapshot } from "./observer.ts";
 import { type DepSnapshot, validateService } from "./validate.ts";
 
-/** Lifecycle phase of the static service binding table. */
+/** Lifecycle phase of the service binding table. */
 export type ServiceRegistryPhase = "writable" | "frozen" | "cleared";
 
-/** Input describing one resolved static service binding to store in `ServiceRegistry`. */
+/** Input describing one resolved service binding to store in `ServiceRegistry`. */
 export interface ServiceBindingInput {
   readonly service: AnyServiceDefinition;
   readonly serviceId: string;
@@ -20,7 +20,7 @@ interface ServiceBinding {
   readonly pluginId: string;
 }
 
-/** Read-only view of the frozen service binding table exposed to dynamic plugins and host reads. */
+/** Read-only view of the frozen service binding table exposed to extensions and host reads. */
 export interface ReadonlyServiceRegistry {
   /** Reads a required service from the frozen binding table by `ServiceDefinition` object reference. */
   getRequired<T>(service: unknown, context: string): T;
@@ -30,15 +30,15 @@ export interface ReadonlyServiceRegistry {
 }
 
 /**
- * Monotonic static service binding table (`writable -> frozen -> cleared`).
- * Populated during static boot, frozen before dynamic plugins mount, and cleared on rollback or shutdown.
+ * Monotonic service binding table (`writable -> frozen -> cleared`).
+ * Populated during boot, frozen before extensions mount, and cleared on rollback or shutdown.
  */
 export interface ServiceRegistry extends ReadonlyServiceRegistry {
   /** Returns the current registry lifecycle phase. */
   phase(): ServiceRegistryPhase;
 
   /**
-   * Binds a resolved static service implementation while the registry is `"writable"`.
+   * Binds a resolved service implementation while the registry is `"writable"`.
    * Expects `serviceId` to already be snapshotted at registration time so unfrozen descriptors
    * are never re-read.
    *
@@ -54,7 +54,7 @@ export interface ServiceRegistry extends ReadonlyServiceRegistry {
   snapshotDeps(snapshot: DepSnapshot): Readonly<Record<string, unknown>>;
 
   /**
-   * Returns a deeply frozen pure-data snapshot of static service bindings in bind order
+   * Returns a deeply frozen pure-data snapshot of service bindings in bind order
    * while `"frozen"`, or an empty frozen array while `"writable"` or `"cleared"`.
    */
   listServices(): readonly ServiceSnapshot[];
@@ -73,7 +73,7 @@ export interface ServiceRegistry extends ReadonlyServiceRegistry {
 const EMPTY_FROZEN_BAG: Readonly<Record<string, never>> = Object.freeze({});
 const EMPTY_SERVICE_SNAPSHOTS: readonly ServiceSnapshot[] = Object.freeze([]);
 
-/** Creates an isolated static `ServiceRegistry` instance. */
+/** Creates an isolated `ServiceRegistry` instance. */
 export function createServiceRegistry(): ServiceRegistry {
   let currentPhase: ServiceRegistryPhase = "writable";
   const byRef = new Map<AnyServiceDefinition, ServiceBinding>();
@@ -216,7 +216,7 @@ export function createServiceRegistry(): ServiceRegistry {
         }
         throw new ZeroError(
           "SERVICE_NOT_FOUND",
-          `${context}: service "${validated.id}" has no static provider.`,
+          `${context}: service "${validated.id}" has no provider.`,
           { details: { serviceId: validated.id, context } },
         );
       }

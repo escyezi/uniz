@@ -101,11 +101,7 @@ describe("@escyezi/zero zero-dependency boundary", () => {
       import("../../src/index.ts"),
     ]);
 
-    const expectedLayer0 = [
-      "defineDynamicPlugin",
-      "defineService",
-      "defineStaticPlugin",
-    ];
+    const expectedLayer0 = ["defineService"];
     const expectedLayer1 = ["ZeroError", "createHost"];
     const expectedLayer2 = [
       "EventBusError",

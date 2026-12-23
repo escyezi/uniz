@@ -1,57 +1,24 @@
+import { testPlugin, testExtension } from "../../fixtures.ts";
 import { describe, expect, test } from "bun:test";
 import {
   type BootContext,
-  type BootRegisterContext,
+  type Registrar,
   createHost,
-  defineDynamicPlugin,
   defineService,
-  defineStaticPlugin,
   type Host,
   type MountContext,
 } from "../../../src/index.ts";
 import { expectZeroError } from "../../layer1/test_helpers.ts";
 
-interface TrackedRef {
-  readonly label: string;
-  readonly ref: WeakRef<object>;
-}
+import {
+  collectGarbage,
+  expectCollected,
+  trackRef as track,
+  type TrackedRef,
+} from "../../weak_refs.ts";
 
 const MIB = 1024 * 1024;
 const MAX_HEAP_GROWTH = 8 * MIB;
-
-function track(label: string, value: object): TrackedRef {
-  return { label, ref: new WeakRef(value) };
-}
-
-function aliveLabels(refs: readonly TrackedRef[]): string[] {
-  return refs
-    .filter(({ ref }) => ref.deref() !== undefined)
-    .map(({ label }) => label);
-}
-
-async function collectGarbage(): Promise<void> {
-  Bun.gc(true);
-  await Promise.resolve();
-  await new Promise<void>((resolve) => {
-    setImmediate(resolve);
-  });
-}
-
-async function expectCollected(
-  refs: readonly TrackedRef[],
-  retainedControl: object,
-): Promise<void> {
-  const controlRef = new WeakRef(retainedControl);
-  for (let attempt = 0; attempt < 12; attempt++) {
-    await collectGarbage();
-    if (aliveLabels(refs).length === 0) {
-      expect(controlRef.deref()).toBe(retainedControl);
-      return;
-    }
-  }
-  expect(controlRef.deref()).toBe(retainedControl);
-  expect(aliveLabels(refs)).toEqual([]);
-}
 
 async function exerciseShutdown(host: Host): Promise<TrackedRef[]> {
   const refs: TrackedRef[] = [];
@@ -61,8 +28,8 @@ async function exerciseShutdown(host: Host): Promise<TrackedRef[]> {
   let staticStartCount = 0;
   let staticStopCount = 0;
   let staticDisposeCount = 0;
-  const staticPlugin = defineStaticPlugin("gc:shutdown-static", (boot) => {
-    boot.provide(service, {
+  const staticPlugin = testPlugin("gc:shutdown-static", (boot) => {
+    boot.service(service, {
       create: (ctx) => {
         const value = { payload: new Uint8Array(MIB) };
         const startHook = (): void => {
@@ -80,7 +47,7 @@ async function exerciseShutdown(host: Host): Promise<TrackedRef[]> {
         refs.push(track("shutdown service", value));
         refs.push(track("shutdown start hook", startHook));
         refs.push(track("shutdown stop hook", stopHook));
-        refs.push(track("shutdown static hook", hook));
+        refs.push(track("shutdown unit hook", hook));
         ctx.onStart(startHook);
         ctx.onStop(stopHook);
         ctx.onDispose(hook);
@@ -88,15 +55,15 @@ async function exerciseShutdown(host: Host): Promise<TrackedRef[]> {
       },
     });
   });
-  const dynamic = defineDynamicPlugin("gc:shutdown-dynamic", (ctx) => {
+  const dynamic = testExtension("gc:shutdown-dynamic", (ctx) => {
     const payload = new Uint8Array(MIB);
     const hook = (): void => {
       void payload.byteLength;
     };
-    refs.push(track("shutdown dynamic hook", hook));
+    refs.push(track("shutdown extension hook", hook));
     ctx.onDispose(hook);
   });
-  refs.push(track("shutdown dynamic plugin", dynamic));
+  refs.push(track("shutdown extension", dynamic));
 
   await host.boot([staticPlugin]);
   host.mount(dynamic);
@@ -119,8 +86,8 @@ async function exerciseBootRollback(
   const service = defineService<{ readonly payload: Uint8Array }>(
     "gc:rollback-service",
   );
-  const started = defineStaticPlugin("gc:rollback-started", (boot) => {
-    boot.provide(service, {
+  const started = testPlugin("gc:rollback-started", (boot) => {
+    boot.service(service, {
       create: (ctx) => {
         const value = { payload: new Uint8Array(MIB) };
         const startHook = (): void => {
@@ -136,7 +103,7 @@ async function exerciseBootRollback(
         refs.push(track("rollback service", value));
         refs.push(track("rollback start hook", startHook));
         refs.push(track("rollback stop hook", stopHook));
-        refs.push(track("rollback static hook", hook));
+        refs.push(track("rollback unit hook", hook));
         ctx.onStart(startHook);
         ctx.onStop(stopHook);
         ctx.onDispose(hook);
@@ -144,8 +111,8 @@ async function exerciseBootRollback(
       },
     });
   });
-  const failing = defineStaticPlugin("gc:rollback-failing", (boot) => {
-    boot.run("fail", {
+  const failing = testPlugin("gc:rollback-failing", (boot) => {
+    boot.task("fail", {
       deps: { service },
       execute: () => {
         throw primary;
@@ -168,7 +135,7 @@ function runHotSwapCycle(
     void payload.byteLength;
   };
   const shouldFail = index % 5 === 0;
-  const plugin = defineDynamicPlugin("gc:hot-swap", (ctx) => {
+  const plugin = testExtension("gc:hot-swap", (ctx) => {
     ctx.onDispose(hook);
     if (shouldFail) throw primary;
   });
@@ -189,7 +156,7 @@ function runHotSwapCycle(
     return;
   }
   host.mount(plugin);
-  expect(host.unmount(plugin)).toBe(true);
+  expect(host.unmount(plugin.id)).toBe(true);
 }
 
 function runLaterDynamicCycle(
@@ -201,14 +168,14 @@ function runLaterDynamicCycle(
   const hook = (): void => {
     void payload.byteLength;
   };
-  const plugin = defineDynamicPlugin("gc:later-dynamic", (ctx) => {
+  const plugin = testExtension("gc:later-dynamic", (ctx) => {
     ctx.onDispose(hook);
   });
   refs.push(track(`later plugin ${index}`, plugin));
   refs.push(track(`later hook ${index}`, hook));
   refs.push(track(`later payload ${index}`, payload));
   host.mount(plugin);
-  expect(host.unmount(plugin)).toBe(true);
+  expect(host.unmount(plugin.id)).toBe(true);
 }
 
 function makeIndependentStartHook(
@@ -295,12 +262,12 @@ async function exerciseThreeStageReclamation(
   const execute = (): void => {
     void runPayload.byteLength;
   };
-  const plugin = defineStaticPlugin("gc:3stage-static", (boot) => {
-    boot.provide(service, {
+  const plugin = testPlugin("gc:3stage-static", (boot) => {
+    boot.service(service, {
       optDeps: { absent: absentOpt },
       create,
     });
-    boot.run("gc:init-task", {
+    boot.task("gc:init-task", {
       deps: { service },
       optDeps: { absent: absentOpt },
       execute,
@@ -308,7 +275,7 @@ async function exerciseThreeStageReclamation(
   });
 
   bootedRefs.push(
-    track("booted static plugin", plugin),
+    track("booted plugin", plugin),
     track("booted absent optDep token", absentOpt),
     track("booted create closure", create),
     track("booted create init payload", initPayload),
@@ -372,8 +339,8 @@ async function exerciseBootedSkipStartShutdown(
     track("skipped stop payload", stopPayload),
   );
   await host.boot([
-    defineStaticPlugin("gc:skip-start", (boot) => {
-      boot.run("unused", {
+    testPlugin("gc:skip-start", (boot) => {
+      boot.task("unused", {
         execute: (ctx) => {
           ctx.onStart(startHook);
           ctx.onStop(stopHook);
@@ -390,7 +357,7 @@ async function exerciseFailedRegisterWithRetainedBootContext(
   registerBoom: Error,
 ): Promise<{
   readonly refs: readonly TrackedRef[];
-  readonly retainedBootCtx: BootRegisterContext;
+  readonly retainedBootCtx: Registrar;
 }> {
   const refs: TrackedRef[] = [];
   const svc = defineService<string>("gc:failed-register-svc");
@@ -403,14 +370,14 @@ async function exerciseFailedRegisterWithRetainedBootContext(
   const execute = (): void => {
     void taskPayload.byteLength;
   };
-  let retainedBootCtx!: BootRegisterContext;
+  let retainedBootCtx!: Registrar;
 
-  const first = defineStaticPlugin("gc:reg-first", (boot) => {
+  const first = testPlugin("gc:reg-first", (boot) => {
     retainedBootCtx = boot;
-    boot.provide(svc, { create });
-    boot.run("task", { execute });
+    boot.service(svc, { create });
+    boot.task("task", { execute });
   });
-  const second = defineStaticPlugin("gc:reg-second", () => {
+  const second = testPlugin("gc:reg-second", () => {
     throw registerBoom;
   });
 
@@ -436,7 +403,7 @@ function mountAndUnmountWithRetainedMountContext(host: Host): {
     void ownPayload.byteLength;
   };
   let retainedMountCtx!: MountContext;
-  const plugin = defineDynamicPlugin("gc:retained-own-mount", (ctx) => {
+  const plugin = testExtension("gc:retained-own-mount", (ctx) => {
     retainedMountCtx = ctx;
     ctx.onDispose(ownHook);
   });
@@ -446,7 +413,7 @@ function mountAndUnmountWithRetainedMountContext(host: Host): {
     track("retained-mount own payload", ownPayload),
   );
   host.mount(plugin);
-  expect(host.unmount(plugin)).toBe(true);
+  expect(host.unmount(plugin.id)).toBe(true);
   return { refs, retainedMountCtx };
 }
 
@@ -500,11 +467,17 @@ describe("layer1 GC strong-reference release", () => {
       expect(host.use(service)).toEqual({ ok: true });
       expect(host.inspect()).toEqual({
         phase: "booted",
-        staticPlugins: ["gc:3stage-static"],
+        plugins: [
+          {
+            pluginId: "gc:3stage-static",
+            removable: false,
+            mounted: false,
+            disposeHookCount: 0,
+          },
+        ],
         services: [
           { serviceId: "gc:3stage-service", pluginId: "gc:3stage-static" },
         ],
-        dynamicPlugins: [],
       });
 
       // Stage 2 ("running"): onStart hooks, start(options), and start AbortController are reclaimed,
@@ -538,7 +511,7 @@ describe("layer1 GC strong-reference release", () => {
     await expectCollected(refs, retainedControl);
   });
 
-  test("releases static services, hooks, and dynamic plugins after shutdown", async () => {
+  test("releases services, hooks, and extensions after shutdown", async () => {
     const host = createHost();
     const retainedControl = { retained: true };
     const refs = await exerciseShutdown(host);
@@ -546,7 +519,7 @@ describe("layer1 GC strong-reference release", () => {
     await expectCollected(refs, retainedControl);
     expect(host.phase()).toBe("stopped");
     expect(host.inspect().services).toEqual([]);
-    expect(host.inspect().dynamicPlugins).toEqual([]);
+    expect(host.inspect().plugins.filter((p) => p.mounted)).toEqual([]);
   });
 
   test("releases service instances and hooks after boot rollback", async () => {
@@ -569,9 +542,9 @@ describe("layer1 GC strong-reference release", () => {
     await host.boot([]);
     await host.start();
     for (let index = 0; index < 500; index++) {
-      const plugin = defineDynamicPlugin("gc:warmup", () => {});
+      const plugin = testExtension("gc:warmup", () => {});
       host.mount(plugin);
-      host.unmount(plugin);
+      host.unmount(plugin.id);
     }
     await collectGarbage();
 
@@ -583,7 +556,12 @@ describe("layer1 GC strong-reference release", () => {
       runHotSwapCycle(host, index, primary, refs);
     }
 
-    expect(host.mountedPlugins()).toEqual([]);
+    expect(
+      host
+        .inspect()
+        .plugins.filter((p) => p.mounted)
+        .map((p) => p.pluginId),
+    ).toEqual([]);
     expect(refs.length).toBe(60);
     await expectCollected(refs, retainedControl);
     await collectGarbage();
@@ -599,11 +577,11 @@ describe("layer1 GC strong-reference release", () => {
     const retainedControl = { retained: true };
     const service = defineService("gc:revoked-service");
     let retainedContext!: MountContext;
-    const first = defineDynamicPlugin("gc:retained-context", (ctx) => {
+    const first = testExtension("gc:retained-context", (ctx) => {
       retainedContext = ctx;
     });
     host.mount(first);
-    host.unmount(first);
+    host.unmount(first.id);
     expectZeroError(
       () => retainedContext.onDispose(() => {}),
       "CONTEXT_REVOKED",
@@ -617,14 +595,19 @@ describe("layer1 GC strong-reference release", () => {
     }
     await expectCollected(refs, retainedControl);
     expect(retainedContext.id).toBe("gc:retained-context");
-    expect(host.mountedPlugins()).toEqual([]);
+    expect(
+      host
+        .inspect()
+        .plugins.filter((p) => p.mounted)
+        .map((p) => p.pluginId),
+    ).toEqual([]);
     await host.shutdown();
   });
 
-  test("retained revoked BootRegisterContext (failed register) and MountContext (unmounted) do not pin own closures", async () => {
+  test("retained revoked Registrar (failed register) and MountContext (unmounted) do not pin own closures", async () => {
     const retainedControl = { retained: true };
 
-    // 1. Failed register() leaves a retained revoked BootRegisterContext: earlier factories/tokens must still be GC'd.
+    // 1. Failed register() leaves a retained revoked Registrar: earlier factories/tokens must still be GC'd.
     const host1 = createHost();
     const registerBoom = new Error("register failed");
     const { refs: bootRegRefs, retainedBootCtx } =
@@ -632,19 +615,19 @@ describe("layer1 GC strong-reference release", () => {
     expect(host1.phase()).toBe("stopped");
     expectZeroError(
       () =>
-        retainedBootCtx.provide(defineService("x"), {
+        retainedBootCtx.service(defineService("x"), {
           create: () => 1,
         }),
       "CONTEXT_REVOKED",
     );
     expectZeroError(
-      () => retainedBootCtx.run("x", { execute: () => {} }),
+      () => retainedBootCtx.task("x", { execute: () => {} }),
       "CONTEXT_REVOKED",
     );
     await expectCollected(bootRegRefs, retainedControl);
     expect(retainedBootCtx.id).toBe("gc:reg-first");
 
-    // 2. Unmounted dynamic plugin whose MountContext was retained: its own onDispose hook & payload must be GC'd.
+    // 2. Unmounted extension whose MountContext was retained: its own onDispose hook & payload must be GC'd.
     const host2 = createHost();
     await host2.boot([]);
     const { refs: mountOwnRefs, retainedMountCtx } =
@@ -656,5 +639,69 @@ describe("layer1 GC strong-reference release", () => {
     await expectCollected(mountOwnRefs, retainedControl);
     expect(retainedMountCtx.id).toBe("gc:retained-own-mount");
     await host2.shutdown();
+  });
+});
+
+async function exerciseRetainedDefinition() {
+  const host = createHost();
+  const refs: TrackedRef[] = [];
+  const retained: (Registrar | MountContext)[] = [];
+  const definition = testPlugin("retained", (r) => {
+    retained.push(r);
+    r.ext((ctx) => {
+      retained.push(ctx);
+      const payload = new Uint8Array(MIB);
+      const hook = () => {
+        void payload.byteLength;
+      };
+      refs.push(
+        track("detached extension payload", payload),
+        track("detached cleanup", hook),
+      );
+      ctx.onDispose(hook);
+    });
+  });
+  await host.boot([definition]);
+  expect(host.unmount(definition.id)).toBe(true);
+  return { refs, control: { host, definition, retained } };
+}
+
+async function releaseHostWithRetainedSnapshot() {
+  const host = createHost();
+  const plugin = testExtension("released", () => {});
+  await host.boot([plugin]);
+  const snapshot = host.inspect();
+  expect(host.unmount(plugin.id)).toBe(true);
+  return { snapshot, refs: [track("host", host), track("definition", plugin)] };
+}
+
+async function mountAndReleaseDefinition(host: Host) {
+  const plugin = testExtension("active", () => {});
+  await host.boot([plugin]);
+  return [
+    track("active definition", plugin),
+    track("register", plugin.register),
+  ];
+}
+
+describe("plugin record ownership", () => {
+  test("retaining the host, input and contexts releases the detached cleanup stack", async () => {
+    const { refs, control } = await exerciseRetainedDefinition();
+    await expectCollected(refs, control);
+    await control.host.shutdown();
+  });
+
+  test("retaining the plugin snapshot cannot pin the host or input definition", async () => {
+    const { refs, snapshot } = await releaseHostWithRetainedSnapshot();
+    await expectCollected(refs, snapshot);
+    expect(snapshot.plugins[0]?.pluginId).toBe("released");
+  });
+
+  test("a live plugin can be unmounted by ID after its input and entry are collected", async () => {
+    const host = createHost();
+    const refs = await mountAndReleaseDefinition(host);
+    await expectCollected(refs, host);
+    expect(host.unmount("active")).toBe(true);
+    await host.shutdown();
   });
 });

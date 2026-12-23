@@ -1,12 +1,11 @@
+import { testPlugin, testExtension } from "../fixtures.ts";
+import type { PluginDefinition } from "../../src/index.ts";
 import { describe, expect, test } from "bun:test";
 import {
-  type BootRegisterContext,
+  type Registrar,
   createHost,
-  defineDynamicPlugin,
   defineService,
-  defineStaticPlugin,
   type HostEvent,
-  type StaticPluginDefinition,
   ZeroError,
   type ZeroErrorCode,
 } from "../../src/index.ts";
@@ -20,7 +19,12 @@ describe("layer1 host boot lifecycle", () => {
   test("boots empty plugin list and rejects subsequent boot calls without disturbing booted host", async () => {
     const host = createHost();
     expect(host.phase()).toBe("created");
-    expect(host.mountedPlugins()).toEqual([]);
+    expect(
+      host
+        .inspect()
+        .plugins.filter((p) => p.mounted)
+        .map((p) => p.pluginId),
+    ).toEqual([]);
 
     await host.boot([]);
     expect(host.phase()).toBe("booted");
@@ -36,94 +40,84 @@ describe("layer1 host boot lifecycle", () => {
   test("validates input arrays, plugins, ids, specs, hooks, and transitions to stopped on failure", async () => {
     const cases: Array<{
       readonly name: string;
-      readonly run: () => Promise<void>;
+      readonly run: () => Promise<unknown>;
       readonly code: ZeroErrorCode;
     }> = [
       {
-        name: "non-array staticPlugins",
+        name: "non-array plugins",
         run: () =>
-          createHost().boot(
-            null as unknown as readonly StaticPluginDefinition[],
-          ),
+          createHost().boot(null as unknown as readonly PluginDefinition[]),
         code: "INVALID_ARGUMENT",
       },
       {
-        name: "dynamic plugin passed to boot",
-        run: () =>
-          createHost().boot([
-            defineDynamicPlugin(
-              "dyn",
-              () => {},
-            ) as unknown as StaticPluginDefinition,
-          ]),
+        name: "empty declaration",
+        run: () => createHost().boot([testPlugin("empty", () => {})]),
         code: "INVALID_ARGUMENT",
       },
       {
-        name: "static plugin with non-function register",
+        name: "plugin with non-function register",
         run: () =>
-          createHost().boot([
-            defineStaticPlugin("bad", null as unknown as () => void),
-          ]),
+          createHost().boot([testPlugin("bad", null as unknown as () => void)]),
         code: "INVALID_ARGUMENT",
       },
       {
         name: "blank plugin id",
-        run: () => createHost().boot([defineStaticPlugin(" bad ", () => {})]),
+        run: () => createHost().boot([testPlugin(" bad ", () => {})]),
         code: "INVALID_ARGUMENT",
       },
       {
-        name: "duplicate static plugin reference",
+        name: "duplicate plugin reference",
         run: () => {
-          const p = defineStaticPlugin("dup", () => {});
+          const p = testPlugin("dup", () => {});
           return createHost().boot([p, p]);
         },
         code: "DUPLICATE_PLUGIN",
       },
       {
-        name: "duplicate static plugin id",
+        name: "duplicate plugin id",
         run: () =>
           createHost().boot([
-            defineStaticPlugin("dup", () => {}),
-            defineStaticPlugin("dup", () => {}),
+            testPlugin("dup", () => {}),
+            testPlugin("dup", () => {}),
           ]),
         code: "DUPLICATE_PLUGIN",
       },
       {
-        name: "invalid service object in provide",
+        name: "invalid service object in service",
         run: () =>
           createHost().boot([
-            defineStaticPlugin("p", (boot) => {
-              boot.provide(null as never, { create: () => 1 });
+            testPlugin("p", (boot) => {
+              boot.service(null as never, { create: () => 1 });
             }),
           ]),
         code: "INVALID_ARGUMENT",
       },
       {
-        name: "invalid service id in provide",
+        name: "invalid service id in service",
         run: () =>
           createHost().boot([
-            defineStaticPlugin("p", (boot) => {
-              boot.provide(defineService<number>(""), { create: () => 1 });
+            testPlugin("p", (boot) => {
+              boot.service(defineService<number>(""), { create: () => 1 });
             }),
           ]),
         code: "INVALID_ARGUMENT",
       },
       {
-        name: "non-object provide spec",
+        name: "non-object service spec",
         run: () =>
           createHost().boot([
-            defineStaticPlugin("p", (boot) => {
-              boot.provide(defineService<number>("a:num"), null as never);
+            testPlugin("p", (boot) => {
+              boot.service(defineService<number>("a:num"), null as never);
             }),
           ]),
         code: "INVALID_ARGUMENT",
       },
       {
-        name: "missing create in provide spec",
+        name: "missing create in service spec",
         run: () =>
           createHost().boot([
-            defineStaticPlugin("p", (boot) => {
-              boot.provide(defineService<number>("a:num"), {} as never);
+            testPlugin("p", (boot) => {
+              boot.service(defineService<number>("a:num"), {} as never);
             }),
           ]),
         code: "INVALID_ARGUMENT",
@@ -132,8 +126,8 @@ describe("layer1 host boot lifecycle", () => {
         name: "non-plain deps object (Map)",
         run: () =>
           createHost().boot([
-            defineStaticPlugin("p", (boot) => {
-              boot.provide(defineService<number>("a:num"), {
+            testPlugin("p", (boot) => {
+              boot.service(defineService<number>("a:num"), {
                 deps: new Map() as never,
                 create: () => 1,
               });
@@ -145,8 +139,8 @@ describe("layer1 host boot lifecycle", () => {
         name: "non-plain optDeps object (Array)",
         run: () =>
           createHost().boot([
-            defineStaticPlugin("p", (boot) => {
-              boot.run("bad-opt-deps", {
+            testPlugin("p", (boot) => {
+              boot.task("bad-opt-deps", {
                 optDeps: [] as never,
                 execute: () => {},
               });
@@ -158,29 +152,29 @@ describe("layer1 host boot lifecycle", () => {
         name: "blank name in run",
         run: () =>
           createHost().boot([
-            defineStaticPlugin("p", (boot) => {
-              boot.run(" ", { execute: () => {} });
+            testPlugin("p", (boot) => {
+              boot.task(" ", { execute: () => {} });
             }),
           ]),
         code: "INVALID_ARGUMENT",
       },
       {
-        name: "duplicate run name within same plugin",
+        name: "duplicate task name within same plugin",
         run: () =>
           createHost().boot([
-            defineStaticPlugin("p", (boot) => {
-              boot.run("dup", { execute: () => {} });
-              boot.run("dup", { execute: () => {} });
+            testPlugin("p", (boot) => {
+              boot.task("dup", { execute: () => {} });
+              boot.task("dup", { execute: () => {} });
             }),
           ]),
-        code: "DUPLICATE_RUN",
+        code: "DUPLICATE_TASK",
       },
       {
-        name: "missing execute in run spec",
+        name: "missing execute in task spec",
         run: () =>
           createHost().boot([
-            defineStaticPlugin("p", (boot) => {
-              boot.run("missing-exec", {} as never);
+            testPlugin("p", (boot) => {
+              boot.task("missing-exec", {} as never);
             }),
           ]),
         code: "INVALID_ARGUMENT",
@@ -189,8 +183,8 @@ describe("layer1 host boot lifecycle", () => {
         name: "non-function onDispose hook during create",
         run: () =>
           createHost().boot([
-            defineStaticPlugin("p", (boot) => {
-              boot.run("bad-hook", {
+            testPlugin("p", (boot) => {
+              boot.task("bad-hook", {
                 execute: (ctx) => {
                   ctx.onDispose("nope" as never);
                 },
@@ -207,17 +201,17 @@ describe("layer1 host boot lifecycle", () => {
 
     const host = createHost();
     await expectRejectCode(
-      host.boot([defineStaticPlugin(" ", () => {})]),
+      host.boot([testPlugin(" ", () => {})]),
       "INVALID_ARGUMENT",
     );
     expect(host.phase()).toBe("stopped");
   });
 
-  test("rejects async or thenable register() callbacks and revokes BootRegisterContext", async () => {
+  test("rejects async or thenable register() callbacks and revokes Registrar", async () => {
     const asyncHost = createHost();
     await expectRejectCode(
       asyncHost.boot([
-        defineStaticPlugin("async-reg", (async () => {
+        testPlugin("async-reg", (async () => {
           throw new Error("should not cause unhandled rejection");
         }) as unknown as () => void),
       ]),
@@ -235,7 +229,7 @@ describe("layer1 host boot lifecycle", () => {
     const thenableHost = createHost();
     await expectRejectCode(
       thenableHost.boot([
-        defineStaticPlugin(
+        testPlugin(
           "thenable-reg",
           (() => customThenable) as unknown as () => void,
         ),
@@ -244,43 +238,43 @@ describe("layer1 host boot lifecycle", () => {
     );
     expect(customThenCalled).toBe(false);
 
-    let leakedBoot:
-      Parameters<StaticPluginDefinition["register"]>[0] | undefined;
+    let leakedBoot: Parameters<PluginDefinition["register"]>[0] | undefined;
     const svc = defineService<number>("core:n");
     const revokeHost = createHost();
     await revokeHost.boot([
-      defineStaticPlugin("leak", (boot) => {
+      testPlugin("leak", (boot) => {
         leakedBoot = boot;
+        boot.task("capture", { execute() {} });
       }),
     ]);
 
-    expect(() => leakedBoot!.provide(svc, { create: () => 1 })).toThrow(
+    expect(() => leakedBoot!.service(svc, { create: () => 1 })).toThrow(
       ZeroError,
     );
     try {
-      leakedBoot!.run("after-revoke", { execute: () => {} });
+      leakedBoot!.task("after-revoke", { execute: () => {} });
     } catch (error) {
       expect((error as ZeroError).code).toBe("CONTEXT_REVOKED");
     }
     await revokeHost.shutdown();
   });
 
-  test("throws DUPLICATE_SERVICE immediately inside boot.provide without corrupting first registration", async () => {
+  test("throws DUPLICATE_SERVICE immediately inside boot.service without corrupting first registration", async () => {
     const svc = defineService<string>("core:val");
     const svcSameId = defineService<string>("core:val");
     const host = createHost();
     const caughtCodes: string[] = [];
 
     await host.boot([
-      defineStaticPlugin("p", (boot) => {
-        boot.provide(svc, { create: () => "first" });
+      testPlugin("p", (boot) => {
+        boot.service(svc, { create: () => "first" });
         try {
-          boot.provide(svc, { create: () => "second-ref" });
+          boot.service(svc, { create: () => "second-ref" });
         } catch (error) {
           caughtCodes.push((error as ZeroError).code);
         }
         try {
-          boot.provide(svcSameId, { create: () => "second-id" });
+          boot.service(svcSameId, { create: () => "second-id" });
         } catch (error) {
           caughtCodes.push((error as ZeroError).code);
         }
@@ -294,11 +288,11 @@ describe("layer1 host boot lifecycle", () => {
     // Cross-plugin duplicate service reference and same-id different-reference are also rejected.
     const refErr = await expectRejectCode(
       createHost().boot([
-        defineStaticPlugin("p1", (boot) => {
-          boot.provide(svc, { create: () => "a" });
+        testPlugin("p1", (boot) => {
+          boot.service(svc, { create: () => "a" });
         }),
-        defineStaticPlugin("p2", (boot) => {
-          boot.provide(svc, { create: () => "b" });
+        testPlugin("p2", (boot) => {
+          boot.service(svc, { create: () => "b" });
         }),
       ]),
       "DUPLICATE_SERVICE",
@@ -308,11 +302,11 @@ describe("layer1 host boot lifecycle", () => {
 
     const idErr = await expectRejectCode(
       createHost().boot([
-        defineStaticPlugin("p1", (boot) => {
-          boot.provide(svc, { create: () => "a" });
+        testPlugin("p1", (boot) => {
+          boot.service(svc, { create: () => "a" });
         }),
-        defineStaticPlugin("p2", (boot) => {
-          boot.provide(svcSameId, { create: () => "b" });
+        testPlugin("p2", (boot) => {
+          boot.service(svcSameId, { create: () => "b" });
         }),
       ]),
       "DUPLICATE_SERVICE",
@@ -321,7 +315,7 @@ describe("layer1 host boot lifecycle", () => {
     expect(idErr.message).toContain('plugin "p1"');
   });
 
-  test("executes static units sequentially in topological order with frozen deps/optDeps and private service isolation", async () => {
+  test("executes boot units sequentially in topological order with frozen deps/optDeps and private service isolation", async () => {
     const configSvc = defineService<{ readonly dsn: string }>("core:config");
     const privatePoolSvc = defineService<{ readonly conn: string }>(
       "core:_pool",
@@ -346,9 +340,9 @@ describe("layer1 host boot lifecycle", () => {
 
     const host = createHost();
     await host.boot([
-      defineStaticPlugin("empty-static", () => {}),
-      defineStaticPlugin("core", (boot) => {
-        boot.run("init-core", {
+      testPlugin("task-only", (r) => r.task("noop", { execute() {} })),
+      testPlugin("core", (boot) => {
+        boot.task("init-core", {
           deps: { db: dbSvc, ["__proto__"]: configSvc },
           optDeps: { missing: missingOptSvc, forged: forgedPoolSvc },
           execute: (ctx) => {
@@ -371,7 +365,7 @@ describe("layer1 host boot lifecycle", () => {
           },
         });
 
-        boot.provide(dbSvc, {
+        boot.service(dbSvc, {
           deps: { pool: privatePoolSvc },
           create: async (ctx) => {
             events.push("db:start");
@@ -384,7 +378,7 @@ describe("layer1 host boot lifecycle", () => {
           },
         });
 
-        boot.provide(privatePoolSvc, {
+        boot.service(privatePoolSvc, {
           deps: mutableDeps,
           create: async (ctx) => {
             events.push("pool:start");
@@ -401,8 +395,8 @@ describe("layer1 host boot lifecycle", () => {
         // Mutate original deps object after registration; snapshot must shield planner & runtime.
         mutableDeps.cfg = missingOptSvc as unknown as typeof configSvc;
       }),
-      defineStaticPlugin("cfg", (boot) => {
-        boot.provide(configSvc, {
+      testPlugin("cfg", (boot) => {
+        boot.service(configSvc, {
           create: (ctx) => {
             events.push("cfg:start");
             observedEmptyDeps = ctx.deps;
@@ -445,10 +439,10 @@ describe("layer1 host boot lifecycle", () => {
     // BootContext.onDispose was revoked once execute settled.
     expect(() => leakedBootCtx!.onDispose(() => {})).toThrow(ZeroError);
 
-    // Empty static plugin reserved its id in unified active plugin id space.
-    expect(() =>
-      host.mount(defineDynamicPlugin("empty-static", () => {})),
-    ).toThrow(ZeroError);
+    // A task-only plugin reserves its ID until shutdown.
+    expect(() => host.mount(testExtension("task-only", () => {}))).toThrow(
+      ZeroError,
+    );
 
     await host.shutdown();
     expect(events.slice(8)).toEqual([
@@ -461,16 +455,16 @@ describe("layer1 host boot lifecycle", () => {
 
   test("rejects host mutations during register() and async create() with INVALID_PHASE", async () => {
     const svc = defineService<string>("core:s");
-    const dyn = defineDynamicPlugin("dyn", () => {});
+    const dyn = testExtension("dyn", () => {});
     const host = createHost();
     const observedCodes: string[] = [];
 
     await host.boot([
-      defineStaticPlugin("probe", (boot) => {
+      testPlugin("probe", (boot) => {
         for (const action of [
           () => host.mount(dyn),
           () => host.mountAll([dyn]),
-          () => host.unmount(dyn),
+          () => host.unmount({} as never),
           () => host.use(svc),
           () => host.tryUse(svc),
         ]) {
@@ -480,7 +474,7 @@ describe("layer1 host boot lifecycle", () => {
             observedCodes.push((error as ZeroError).code);
           }
         }
-        boot.provide(svc, {
+        boot.service(svc, {
           create: async () => {
             await expectRejectCode(host.shutdown(), "INVALID_PHASE");
             await expectRejectCode(host.boot([]), "INVALID_PHASE");
@@ -508,14 +502,14 @@ describe("layer1 host boot lifecycle", () => {
 
     await expectRejectCode(
       host.boot([
-        defineStaticPlugin("p", (boot) => {
-          boot.provide(a, {
+        testPlugin("p", (boot) => {
+          boot.service(a, {
             create: () => {
               created = true;
               return "a";
             },
           });
-          boot.run("needs-b", {
+          boot.task("needs-b", {
             deps: { b },
             execute: () => {
               created = true;
@@ -540,8 +534,8 @@ describe("layer1 host boot lifecycle", () => {
 
     try {
       await host.boot([
-        defineStaticPlugin("p", (boot) => {
-          boot.provide(svcA, {
+        testPlugin("p", (boot) => {
+          boot.service(svcA, {
             create: (ctx) => {
               ctx.onDispose(() => {
                 order.push("a:1");
@@ -553,7 +547,7 @@ describe("layer1 host boot lifecycle", () => {
               return "a";
             },
           });
-          boot.provide(svcB, {
+          boot.service(svcB, {
             deps: { a: svcA },
             create: async (ctx) => {
               ctx.onDispose(() => {
@@ -566,7 +560,7 @@ describe("layer1 host boot lifecycle", () => {
               throw rootCause;
             },
           });
-          boot.provide(svcC, {
+          boot.service(svcC, {
             deps: { b: svcB },
             create: () => {
               order.push("c:should-not-run");
@@ -593,8 +587,8 @@ describe("layer1 host boot lifecycle", () => {
 
     await expectRejectCode(
       host.boot([
-        defineStaticPlugin("p", (boot) => {
-          boot.provide(svcA, {
+        testPlugin("p", (boot) => {
+          boot.service(svcA, {
             create: (ctx) => {
               ctx.onDispose(() => {
                 order.push("a:dispose");
@@ -602,7 +596,7 @@ describe("layer1 host boot lifecycle", () => {
               return "a";
             },
           });
-          boot.provide(svcBad, {
+          boot.service(svcBad, {
             deps: { a: svcA },
             create: (ctx) => {
               ctx.onDispose(() => {
@@ -631,8 +625,8 @@ describe("layer1 host boot lifecycle", () => {
 
     const err = await expectRejectCode(
       host.boot([
-        defineStaticPlugin("p", (boot) => {
-          boot.provide(svcA, {
+        testPlugin("p", (boot) => {
+          boot.service(svcA, {
             create: (ctx) => {
               ctx.onDispose(() => {
                 ran.push("a:ok");
@@ -644,7 +638,7 @@ describe("layer1 host boot lifecycle", () => {
               return "a";
             },
           });
-          boot.provide(svcB, {
+          boot.service(svcB, {
             deps: { a: svcA },
             create: (ctx) => {
               ctx.onDispose(async () => {
@@ -662,18 +656,18 @@ describe("layer1 host boot lifecycle", () => {
     expect(err.cause).toBe(primary);
     expect(err.details?.failures).toEqual([
       {
-        stage: "static",
+        stage: "dispose",
         pluginId: "p",
-        unitKind: "provide",
+        unitKind: "service",
         serviceId: "core:b",
         unitLabel: 'service "core:b" (plugin "p")',
         hookIndex: 0,
         error: rollbackErr1,
       },
       {
-        stage: "static",
+        stage: "dispose",
         pluginId: "p",
-        unitKind: "provide",
+        unitKind: "service",
         serviceId: "core:a",
         unitLabel: 'service "core:a" (plugin "p")',
         hookIndex: 1,
@@ -691,8 +685,8 @@ describe("layer1 host boot lifecycle", () => {
     const host = createHost();
 
     await host.boot([
-      defineStaticPlugin("sync-revoke", (boot) => {
-        boot.provide(svc, {
+      testPlugin("sync-revoke", (boot) => {
+        boot.service(svc, {
           create: (ctx) => {
             queueMicrotask(() => {
               try {
@@ -704,7 +698,7 @@ describe("layer1 host boot lifecycle", () => {
             return "sync-value";
           },
         });
-        boot.run("sync-run", {
+        boot.task("sync-run", {
           deps: { svc },
           execute: (ctx) => {
             queueMicrotask(() => {
@@ -727,21 +721,20 @@ describe("layer1 host boot lifecycle", () => {
     await host.shutdown();
   });
 
-  test("snapshots getter-based static plugin and spec properties in a single read and preserves undefined throws", async () => {
+  test("snapshots getter-based plugin and spec properties in a single read and preserves undefined throws", async () => {
     const svc = defineService<string>("core:getter");
     let registerReads = 0;
     let createReads = 0;
 
-    const getterStaticPlugin: StaticPluginDefinition = {
+    const getterStaticPlugin: PluginDefinition = {
       id: "getter-static",
-      kind: "static",
       get register() {
         registerReads += 1;
         if (registerReads > 1) {
-          return null as unknown as StaticPluginDefinition["register"];
+          return null as unknown as PluginDefinition["register"];
         }
-        return (boot: BootRegisterContext) => {
-          boot.provide(svc, {
+        return (boot: Registrar) => {
+          boot.service(svc, {
             get create() {
               createReads += 1;
               if (createReads > 1) {
@@ -766,8 +759,8 @@ describe("layer1 host boot lifecycle", () => {
     let caughtClean: unknown = "sentinel";
     try {
       await cleanHost.boot([
-        defineStaticPlugin("throw-undef", (boot) => {
-          boot.run("undef-run", {
+        testPlugin("throw-undef", (boot) => {
+          boot.task("undef-run", {
             execute: () => {
               throw undefined;
             },
@@ -783,8 +776,8 @@ describe("layer1 host boot lifecycle", () => {
     const disposeErr = new Error("cleanup boom");
     const wrapped = await expectRejectCode(
       dirtyHost.boot([
-        defineStaticPlugin("throw-undef-dirty", (boot) => {
-          boot.run("undef-dirty-run", {
+        testPlugin("throw-undef-dirty", (boot) => {
+          boot.task("undef-dirty-run", {
             execute: (ctx) => {
               ctx.onDispose(() => {
                 throw disposeErr;
@@ -800,11 +793,11 @@ describe("layer1 host boot lifecycle", () => {
     expect(wrapped.cause).toBeUndefined();
     expect(wrapped.details?.failures).toEqual([
       {
-        stage: "static",
+        stage: "dispose",
         pluginId: "throw-undef-dirty",
-        unitKind: "run",
-        runName: "undef-dirty-run",
-        unitLabel: 'boot.run "undef-dirty-run" (plugin "throw-undef-dirty")',
+        unitKind: "task",
+        taskName: "undef-dirty-run",
+        unitLabel: 'r.task "undef-dirty-run" (plugin "throw-undef-dirty")',
         hookIndex: 0,
         error: disposeErr,
       },
@@ -815,8 +808,8 @@ describe("layer1 host boot lifecycle", () => {
     const unprintableDispose = Object.create(null) as unknown;
     const unprintableRollback = await expectRejectCode(
       createHost().boot([
-        defineStaticPlugin("throw-unprintable", (boot) => {
-          boot.run("unprintable-run", {
+        testPlugin("throw-unprintable", (boot) => {
+          boot.task("unprintable-run", {
             execute: (ctx) => {
               ctx.onDispose(() => {
                 throw unprintableDispose;
@@ -831,11 +824,11 @@ describe("layer1 host boot lifecycle", () => {
     expect(unprintableRollback.cause).toBe(unprintablePrimary);
     expect(unprintableRollback.details?.failures).toEqual([
       {
-        stage: "static",
+        stage: "dispose",
         pluginId: "throw-unprintable",
-        unitKind: "run",
-        runName: "unprintable-run",
-        unitLabel: 'boot.run "unprintable-run" (plugin "throw-unprintable")',
+        unitKind: "task",
+        taskName: "unprintable-run",
+        unitLabel: 'r.task "unprintable-run" (plugin "throw-unprintable")',
         hookIndex: 0,
         error: unprintableDispose,
       },
@@ -843,7 +836,7 @@ describe("layer1 host boot lifecycle", () => {
     expect(unprintableRollback.message).toContain("[unprintable error]");
   });
 
-  test("commits empty and synchronous boot on the first microtask and snapshots staticPlugins only once", async () => {
+  test("commits empty and synchronous boot on the first microtask and snapshots plugins only once", async () => {
     // 1. Empty boot commits "booted" after a single microtask turn (Plan 2 Option A).
     const emptyHost = createHost();
     const emptyBootP = emptyHost.boot([]);
@@ -855,13 +848,13 @@ describe("layer1 host boot lifecycle", () => {
     expect(emptyHost.phase()).toBe("stopped");
 
     // 2. Synchronous plugin boot hides state while booting, commits on the first microtask,
-    //    and iterates staticPlugins only once.
+    //    and iterates plugins only once.
     let iteratorReads = 0;
     const svc = defineService<string>("core:single-copy");
     const plugins = new Proxy(
       [
-        defineStaticPlugin("core", (boot) => {
-          boot.provide(svc, { create: () => "ok" });
+        testPlugin("core", (boot) => {
+          boot.service(svc, { create: () => "ok" });
         }),
       ],
       {
@@ -879,9 +872,8 @@ describe("layer1 host boot lifecycle", () => {
     expect(host.phase()).toBe("booting");
     expect(host.inspect()).toEqual({
       phase: "booting",
-      staticPlugins: [],
+      plugins: [],
       services: [],
-      dynamicPlugins: [],
     });
 
     await Promise.resolve();
@@ -893,10 +885,10 @@ describe("layer1 host boot lifecycle", () => {
     expect(host.phase()).toBe("stopped");
   });
 
-  test("keeps boot() in booting until async settlement when staticPlugins Symbol.iterator throws or Proxy is revoked", async () => {
+  test("keeps boot() in booting until async settlement when plugins Symbol.iterator throws or Proxy is revoked", async () => {
     // 1. Throwing Symbol.iterator on a real array.
     const iterErr = new Error("iterator failure");
-    const badList: StaticPluginDefinition[] = [];
+    const badList: PluginDefinition[] = [];
     Object.defineProperty(badList, Symbol.iterator, {
       configurable: true,
       value() {
@@ -928,7 +920,7 @@ describe("layer1 host boot lifecycle", () => {
     ]);
 
     // 2. Revoked Proxy throws TypeError during Array.isArray(), yet still settles asynchronously with paired events.
-    const revocable = Proxy.revocable<StaticPluginDefinition[]>([], {});
+    const revocable = Proxy.revocable<PluginDefinition[]>([], {});
     revocable.revoke();
     const revokedEvents: HostEvent[] = [];
     const revokedHost = createHost({

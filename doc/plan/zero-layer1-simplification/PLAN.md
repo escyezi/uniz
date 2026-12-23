@@ -130,7 +130,7 @@ export type BootUnitDescriptor = StaticUnitIdentity & {
 
 ### 4.1 `StaticRuntime` 状态前后对比
 
-**重构前（[static_runtime.ts](file:///workspace/project/uniz/packages/zero/src/layer1/static_runtime.ts#L80-L160)）**：
+**重构前（[static_runtime.ts](https://github.com/escyezi/uniz/blob/46a98e6ee312e446f1e57c6f82a0269952d0e9107b697d2d2c20e252492040c4/packages/zero/src/layer1/static_runtime.ts#L80-L160)）**：
 - `currentPhase`（5 态）
 - `staticPluginIds: ReadonlySet<string>` + `staticPluginList: readonly string[]`（双份插件 ID，赋值时机分裂）
 - `trackedUnits: TrackedBootUnit[]`（包含 `unit` 闭包/token、`descriptor` 冻结树、6 态 `status`、`bound`、`hooks`，常驻至 `shutdown`）

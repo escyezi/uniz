@@ -1,16 +1,23 @@
 # uniz
 
-Bun Workspaces monorepo hosting `@escyezi/*` packages.
+This Bun workspace contains [`@escyezi/zero`](packages/zero/src/layer1/README.md), an in-memory plugin framework with zero runtime dependencies.
 
-## Packages
+Each plugin has an ID and one synchronous [`register(r)` function](packages/zero/src/layer0/README.md). It can declare services, tasks and extensions together. The host starts services and tasks in dependency order. For plugins that only contribute extensions, you can call `host.mount(definition)` and `host.unmount(id)` while the host runs.
 
-- `packages/zero` (`@escyezi/zero`): zero-dependency plugin runtime and layered foundation (Layer 0 contracts, Layer 1 in-memory host runtime, Layer 2 reserved zero-dependency primitives, enforced by Sheriff).
-
-## Commands
+The [example](packages/zero/example/main.ts) uses a [scoped registry](packages/zero/src/layer2/README.md) to add, remove and remount a counter command.
 
 ```bash
-bun install
-bun run fmt
+bun packages/zero/example/main.ts
+```
+
+## Workspace checks
+
+```bash
+bun install --frozen-lockfile
 bun run lint
 bun run test
 ```
+
+`bun run lint` checks formatting, types, Sheriff layer boundaries, import cycles and unused code. Use `bun run fmt` to format TypeScript. The [verification guide](packages/zero/test/verification/PLAN.md) covers focused tests and the [standalone Bun and Node.js smoke test](packages/zero/test/verification/gc/PLAN.md).
+
+The [migration plan](doc/plan/zero-unified-plugin/PLAN.md) and [verification report](doc/plan/zero-unified-plugin/REPORT.md) document the switch from separate static and dynamic plugins to a single registration function.

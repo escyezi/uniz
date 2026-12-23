@@ -242,7 +242,7 @@ describe("layer1 service registry", () => {
     );
     expect(plainMissing.message).toContain("host.use()");
     expect(plainMissing.message).toContain("core:unknown");
-    expect(plainMissing.message).toContain("has no static provider");
+    expect(plainMissing.message).toContain("has no provider");
     expect(plainMissing.details).toEqual({
       serviceId: "core:unknown",
       context: "host.use()",

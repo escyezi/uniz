@@ -66,7 +66,7 @@ function addAbortListenerOnce(
  * `host.shutdown()` preemption, external listener disposal, and canonical `START_ABORTED` attribution.
  */
 export interface StartCancellation {
-  /** Combined `AbortSignal` passed to static `onStart(signal)` hooks. */
+  /** Combined `AbortSignal` passed to `onStart(signal)` hooks. */
   readonly signal: AbortSignal;
 
   /** Marks startup as preempted by `host.shutdown()` and aborts `signal` synchronously without throwing. */
@@ -79,7 +79,7 @@ export interface StartCancellation {
   isAborted(): boolean;
 
   /**
-   * Resolves the canonical error emitted on `static:start:end` and returned on hook failure/skip.
+   * Resolves the canonical error emitted on `start:unit:end` and returned on hook failure/skip.
    * Captures `hookThrew` / `hookError` so a subsequent microtask-gap `shutdown()` preemption
    * still preserves the original throw as `cause`.
    * Reuses the same `START_ABORTED` instance when attribution matches, avoiding self-referencing `cause`.

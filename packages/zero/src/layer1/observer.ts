@@ -20,35 +20,37 @@ export interface BootOptDepSnapshot {
   readonly resolved: boolean;
 }
 
-/** Lightweight pure-data identity of a static unit (`provide` or `run`), free of dependency graph metadata and live refs. */
-export type StaticUnitIdentity =
+/** Lightweight pure-data identity of a unit (`service` or `task`), free of dependency graph metadata and live refs. */
+export type UnitIdentity =
   | {
-      readonly kind: "provide";
+      readonly kind: "service";
       readonly pluginId: string;
       readonly serviceId: string;
       readonly label: string;
     }
   | {
-      readonly kind: "run";
+      readonly kind: "task";
       readonly pluginId: string;
-      readonly runName: string;
+      readonly taskName: string;
       readonly label: string;
     };
 
-/** Ephemeral boot-plan descriptor of a static unit including dependency edge metadata (emitted only via `boot:plan`). */
-export type BootUnitDescriptor = StaticUnitIdentity & {
+/** Ephemeral boot-plan descriptor of a unit including dependency edge metadata (emitted only via `boot:plan`). */
+export type BootUnitDescriptor = UnitIdentity & {
   readonly deps: readonly BootDepSnapshot[];
   readonly optDeps: readonly BootOptDepSnapshot[];
 };
 
-/** Pure-data registration snapshot of a frozen static service (never exposes token refs or instances). */
+/** Pure-data registration snapshot of a frozen service (never exposes token refs or instances). */
 export interface ServiceSnapshot {
   readonly serviceId: string;
   readonly pluginId: string;
 }
 
-/** Pure-data snapshot of a currently mounted dynamic plugin. */
-export interface DynamicPluginSnapshot {
+/** Pure-data snapshot of a committed plugin. */
+export interface PluginSnapshot {
+  readonly mounted: boolean;
+  readonly removable: boolean;
   readonly pluginId: string;
   readonly disposeHookCount: number;
 }
@@ -56,9 +58,8 @@ export interface DynamicPluginSnapshot {
 /** Deeply frozen, JSON-serializable snapshot of committed `Host` state returned by `host.inspect()`. */
 export interface HostSnapshot {
   readonly phase: HostPhase;
-  readonly staticPlugins: readonly string[];
+  readonly plugins: readonly PluginSnapshot[];
   readonly services: readonly ServiceSnapshot[];
-  readonly dynamicPlugins: readonly DynamicPluginSnapshot[];
 }
 
 /** Synchronous, deterministic lifecycle events emitted to `HostOptions.onEvent`. */
@@ -73,17 +74,23 @@ export type HostEvent =
       readonly pluginCount: number;
     }
   | {
+      readonly type: "plugin:register:error";
+      readonly operation: "boot" | "mount" | "mountAll";
+      readonly pluginId: string;
+      readonly error: unknown;
+    }
+  | {
       readonly type: "boot:plan";
-      readonly staticPlugins: readonly string[];
+      readonly pluginIds: readonly string[];
       readonly units: readonly BootUnitDescriptor[];
     }
   | {
       readonly type: "boot:unit:start";
-      readonly unit: StaticUnitIdentity;
+      readonly unit: UnitIdentity;
     }
   | {
       readonly type: "boot:unit:end";
-      readonly unit: StaticUnitIdentity;
+      readonly unit: UnitIdentity;
       readonly ok: true;
       readonly startHookCount: number;
       readonly stopHookCount: number;
@@ -91,7 +98,7 @@ export type HostEvent =
     }
   | {
       readonly type: "boot:unit:end";
-      readonly unit: StaticUnitIdentity;
+      readonly unit: UnitIdentity;
       readonly ok: false;
       readonly error: unknown;
       readonly startHookCount: number;
@@ -102,6 +109,7 @@ export type HostEvent =
       readonly type: "boot:rollback:start";
       readonly primaryError: unknown;
       readonly unitCount: number;
+      readonly mountCount: number;
     }
   | {
       readonly type: "boot:rollback:end";
@@ -121,27 +129,27 @@ export type HostEvent =
       readonly unitCount: number;
     }
   | {
-      readonly type: "static:start:start";
-      readonly unit: StaticUnitIdentity;
+      readonly type: "start:unit:start";
+      readonly unit: UnitIdentity;
       readonly hookCount: number;
     }
   | {
-      readonly type: "static:start:end";
-      readonly unit: StaticUnitIdentity;
+      readonly type: "start:unit:end";
+      readonly unit: UnitIdentity;
       readonly ok: true;
     }
   | {
-      readonly type: "static:start:end";
-      readonly unit: StaticUnitIdentity;
+      readonly type: "start:unit:end";
+      readonly unit: UnitIdentity;
       readonly ok: false;
       readonly error: unknown;
     }
   | {
       readonly type: "start:rollback:start";
       readonly primaryError: unknown;
-      readonly staticStopUnitCount: number;
-      readonly dynamicCount: number;
-      readonly staticDisposeUnitCount: number;
+      readonly stopUnitCount: number;
+      readonly mountCount: number;
+      readonly disposeUnitCount: number;
     }
   | {
       readonly type: "start:rollback:end";
@@ -157,67 +165,67 @@ export type HostEvent =
       readonly error: unknown;
     }
   | {
-      readonly type: "static:stop:start";
-      readonly unit: StaticUnitIdentity;
+      readonly type: "stop:unit:start";
+      readonly unit: UnitIdentity;
       readonly reason: "rollback" | "shutdown";
       readonly hookCount: number;
     }
   | {
-      readonly type: "static:stop:end";
-      readonly unit: StaticUnitIdentity;
+      readonly type: "stop:unit:end";
+      readonly unit: UnitIdentity;
       readonly reason: "rollback" | "shutdown";
       readonly failures: readonly DisposeFailure[];
     }
   | {
-      readonly type: "dynamic:mount:start";
+      readonly type: "mount:start";
       readonly pluginId: string;
       readonly batch: boolean;
     }
   | {
-      readonly type: "dynamic:mount:end";
+      readonly type: "mount:end";
       readonly pluginId: string;
       readonly batch: boolean;
       readonly ok: true;
       readonly disposeHookCount: number;
     }
   | {
-      readonly type: "dynamic:mount:end";
+      readonly type: "mount:end";
       readonly pluginId: string;
       readonly batch: boolean;
       readonly ok: false;
       readonly error: unknown;
-      readonly rollbackFailures: readonly DisposeFailure[];
+      readonly extIndex: number;
     }
   | {
-      readonly type: "dynamic:unmount:start";
+      readonly type: "unmount:start";
       readonly pluginId: string;
       readonly reason: "unmount" | "rollback" | "shutdown";
       readonly hookCount: number;
     }
   | {
-      readonly type: "dynamic:unmount:end";
+      readonly type: "unmount:end";
       readonly pluginId: string;
       readonly reason: "unmount" | "rollback" | "shutdown";
       readonly failures: readonly DisposeFailure[];
     }
   | {
-      readonly type: "static:dispose:start";
-      readonly unit: StaticUnitIdentity;
+      readonly type: "dispose:unit:start";
+      readonly unit: UnitIdentity;
       readonly reason: "rollback" | "shutdown";
       readonly hookCount: number;
     }
   | {
-      readonly type: "static:dispose:end";
-      readonly unit: StaticUnitIdentity;
+      readonly type: "dispose:unit:end";
+      readonly unit: UnitIdentity;
       readonly reason: "rollback" | "shutdown";
       readonly failures: readonly DisposeFailure[];
     }
   | {
       readonly type: "shutdown:start";
       readonly fromPhase: "created" | "booted" | "starting" | "running";
-      readonly staticStopUnitCount: number;
-      readonly dynamicCount: number;
-      readonly staticDisposeUnitCount: number;
+      readonly stopUnitCount: number;
+      readonly mountCount: number;
+      readonly disposeUnitCount: number;
     }
   | {
       readonly type: "shutdown:end";
@@ -228,7 +236,7 @@ export type HostEvent =
 export interface HostOptions {
   /**
    * Synchronous lifecycle event observer. Return values are ignored (never awaited).
-   * Inside this callback only pure inspection methods (`phase`, `mountedPlugins`, `inspect`) are allowed;
+   * Inside this callback only pure inspection methods (`phase`, `inspect`) are allowed;
    * calling `use`, `tryUse`, or mutating host methods is rejected with `REENTRANT_OPERATION`.
    */
   readonly onEvent?: (event: HostEvent) => void;
@@ -296,26 +304,19 @@ function freezeHostEvent(event: HostEvent): HostEvent {
     case "boot:plan":
       return Object.freeze({
         type: event.type,
-        staticPlugins: Object.freeze([...event.staticPlugins]),
+        pluginIds: Object.freeze([...event.pluginIds]),
         units: Object.freeze([...event.units]),
       });
     case "boot:rollback:end":
     case "start:rollback:end":
-    case "static:stop:end":
-    case "dynamic:unmount:end":
-    case "static:dispose:end":
+    case "stop:unit:end":
+    case "unmount:end":
+    case "dispose:unit:end":
     case "shutdown:end":
       return Object.freeze({
         ...event,
         failures: freezeDisposeFailures(event.failures),
       });
-    case "dynamic:mount:end":
-      return event.ok
-        ? Object.freeze({ ...event })
-        : Object.freeze({
-            ...event,
-            rollbackFailures: freezeDisposeFailures(event.rollbackFailures),
-          });
     default:
       return Object.freeze({ ...event });
   }
@@ -348,22 +349,20 @@ export function createHostEventEmitter(
   };
 }
 
-/** Creates a deeply frozen `StaticUnitIdentity` with no dependency edges or live service references. */
-export function freezeStaticUnitIdentity(
-  unit: StaticUnitIdentity,
-): StaticUnitIdentity {
+/** Creates a deeply frozen `UnitIdentity` with no dependency edges or live service references. */
+export function freezeUnitIdentity(unit: UnitIdentity): UnitIdentity {
   return Object.freeze(
-    unit.kind === "provide"
+    unit.kind === "service"
       ? {
-          kind: "provide" as const,
+          kind: "service" as const,
           pluginId: unit.pluginId,
           serviceId: unit.serviceId,
           label: unit.label,
         }
       : {
-          kind: "run" as const,
+          kind: "task" as const,
           pluginId: unit.pluginId,
-          runName: unit.runName,
+          taskName: unit.taskName,
           label: unit.label,
         },
   );
@@ -375,7 +374,7 @@ export function buildBootPlanDescriptors(
 ): readonly BootUnitDescriptor[] {
   const providedRefs = new Set<AnyServiceDefinition>();
   for (const unit of orderedUnits) {
-    if (unit.kind === "provide") {
+    if (unit.kind === "service") {
       providedRefs.add(unit.service);
     }
   }
@@ -396,9 +395,9 @@ export function buildBootPlanDescriptors(
         ),
       );
       return Object.freeze(
-        unit.kind === "provide"
+        unit.kind === "service"
           ? {
-              kind: "provide" as const,
+              kind: "service" as const,
               pluginId: unit.pluginId,
               serviceId: unit.serviceId,
               label: unit.label,
@@ -406,9 +405,9 @@ export function buildBootPlanDescriptors(
               optDeps,
             }
           : {
-              kind: "run" as const,
+              kind: "task" as const,
               pluginId: unit.pluginId,
-              runName: unit.runName,
+              taskName: unit.taskName,
               label: unit.label,
               deps,
               optDeps,

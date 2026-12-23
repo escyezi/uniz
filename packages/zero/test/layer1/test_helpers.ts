@@ -85,7 +85,7 @@ export async function withUnhandledRejectionGuard(
 
 export function expectFailedEventError(
   events: readonly HostEvent[],
-  type: "static:start:end" | "start:end",
+  type: "start:unit:end" | "start:end",
   expected: unknown,
 ): void {
   const ev = events.find((e) => e.type === type);

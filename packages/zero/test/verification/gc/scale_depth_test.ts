@@ -1,14 +1,13 @@
+import { testPlugin, testExtension } from "../../fixtures.ts";
+import type { PluginDefinition } from "../../../src/index.ts";
 import { describe, expect, test } from "bun:test";
 import {
   type BootContext,
   createHost,
-  defineDynamicPlugin,
   defineService,
-  defineStaticPlugin,
   type ServiceDefinition,
-  type StaticPluginDefinition,
 } from "../../../src/index.ts";
-import { type BootUnit, planStaticBoot } from "../../../src/layer1/planner.ts";
+import { type BootUnit, planBoot } from "../../../src/layer1/planner.ts";
 import type { DepSnapshot } from "../../../src/layer1/validate.ts";
 
 type Service = ServiceDefinition<number>;
@@ -16,7 +15,7 @@ type DepEntry = readonly [string, Service];
 
 interface ScaleNode {
   readonly index: number;
-  readonly kind: "provide" | "run";
+  readonly kind: "service" | "task";
   readonly pluginId: string;
   readonly service?: Service;
   readonly deps: DepEntry[];
@@ -47,12 +46,12 @@ function makeWideDag(size: number): ScaleNode[] {
   const nodes: ScaleNode[] = [];
   const providers: ScaleNode[] = [];
   for (let index = 0; index < size; index++) {
-    const kind = index === 0 || random() < 0.65 ? "provide" : "run";
+    const kind = index === 0 || random() < 0.65 ? "service" : "task";
     const node: ScaleNode = {
       index,
       kind,
       pluginId: `scale:plugin:${index % 20}`,
-      ...(kind === "provide"
+      ...(kind === "service"
         ? { service: defineService<number>(`scale:service:${index}`) }
         : {}),
       deps: [],
@@ -83,7 +82,7 @@ function makeWideDag(size: number): ScaleNode[] {
     }
 
     nodes.push(node);
-    if (kind === "provide") providers.push(node);
+    if (kind === "service") providers.push(node);
   }
   return shuffled(nodes, random);
 }
@@ -104,10 +103,10 @@ function toScalePlugins(
   nodes: readonly ScaleNode[],
   startOrder: number[],
   disposeOrder: number[],
-): StaticPluginDefinition[] {
+): PluginDefinition[] {
   const providers = new Map(
     nodes.flatMap((node) =>
-      node.kind === "provide" ? [[node.service!, node] as const] : [],
+      node.kind === "service" ? [[node.service!, node] as const] : [],
     ),
   );
   const dependents = new Map<number, Set<number>>();
@@ -146,19 +145,19 @@ function toScalePlugins(
       disposed.add(node.index);
       alive.delete(node.index);
     });
-    if (node.kind === "provide") alive.add(node.index);
+    if (node.kind === "service") alive.add(node.index);
   };
 
   const pluginIds = [...new Set(nodes.map((node) => node.pluginId))];
   return pluginIds.map((pluginId) =>
-    defineStaticPlugin(pluginId, (boot) => {
+    testPlugin(pluginId, (boot) => {
       for (const node of nodes.filter((item) => item.pluginId === pluginId)) {
         const spec = {
           deps: Object.fromEntries(node.deps),
           optDeps: Object.fromEntries(node.optDeps),
         };
-        if (node.kind === "provide") {
-          boot.provide(node.service!, {
+        if (node.kind === "service") {
+          boot.service(node.service!, {
             ...spec,
             create: (ctx) => {
               execute(node, ctx);
@@ -166,7 +165,7 @@ function toScalePlugins(
             },
           });
         } else {
-          boot.run(`run_${node.index}`, {
+          boot.task(`run_${node.index}`, {
             ...spec,
             execute: (ctx) => {
               execute(node, ctx);
@@ -192,7 +191,7 @@ function makeDeepChain(size: number): {
         ? []
         : [["previous", { ref: previous, id: previous.id }]];
     return {
-      kind: "provide",
+      kind: "service",
       pluginId: "depth",
       service,
       serviceId: service.id,
@@ -206,14 +205,14 @@ function makeDeepChain(size: number): {
 }
 
 describe("layer1 scale and dependency-depth verification", () => {
-  test("runs 500 static units and 500 dynamic plugins within budget", async () => {
+  test("runs 500 boot units and 500 extensions within budget", async () => {
     const nodes = makeWideDag(500);
     const staticStartOrder: number[] = [];
     const staticDisposeOrder: number[] = [];
     const dynamicDisposeOrder: number[] = [];
     const plugins = toScalePlugins(nodes, staticStartOrder, staticDisposeOrder);
     const dynamics = Array.from({ length: 500 }, (_, index) =>
-      defineDynamicPlugin(`scale:dynamic:${index}`, (ctx) => {
+      testExtension(`scale:dynamic:${index}`, (ctx) => {
         ctx.onDispose(() => {
           dynamicDisposeOrder.push(index);
         });
@@ -224,7 +223,12 @@ describe("layer1 scale and dependency-depth verification", () => {
     const startedAt = performance.now();
     await host.boot(plugins);
     host.mountAll(dynamics);
-    expect(host.mountedPlugins()).toEqual(dynamics);
+    expect(
+      host
+        .inspect()
+        .plugins.filter((p) => p.mounted)
+        .map((p) => p.pluginId),
+    ).toEqual(dynamics.map((d) => d.id));
     await host.shutdown();
     const elapsed = performance.now() - startedAt;
 
@@ -244,14 +248,14 @@ describe("layer1 scale and dependency-depth verification", () => {
   test("plans reversed linear chains up to 10000 nodes without stack overflow", () => {
     for (const size of [200, 1000, 3000, 8000, 10_000]) {
       const { units, expectedOrder } = makeDeepChain(size);
-      const planned = planStaticBoot(units);
+      const planned = planBoot(units);
       expect(planned.length, `depth ${size}`).toBe(size);
       for (let index = 0; index < size; index++) {
         const expected = expectedOrder[index]!;
         const actual = planned[index]!;
         expect(actual, `depth ${size}, index ${index}`).toBe(expected);
         expect(actual).toMatchObject({
-          kind: "provide",
+          kind: "service",
           pluginId: "depth",
           serviceId: `depth:service:${index}`,
         });

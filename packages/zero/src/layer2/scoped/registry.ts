@@ -1,5 +1,5 @@
 import {
-  type BootRegisterContext,
+  type Registrar,
   defineService,
   type DisposeScope,
   type MountContext,
@@ -54,21 +54,21 @@ export interface AutoKeyedRegistryOptions<K, V> {
 }
 
 /**
- * Stateless single-token declarative blueprint for a keyed static registry service.
- * Each `Host` that calls `attach(boot)` gets its own isolated `ScopedMap` instance.
+ * Stateless single-token declarative blueprint for a keyed registry service.
+ * Each `Host` that calls `attach(r)` gets its own isolated `ScopedMap` instance.
  */
 export interface KeyedRegistryDefinition<K, V> {
   readonly id: string;
   readonly service: ServiceDefinition<ScopedMap<K, V>>;
   /**
-   * Registers this registry's static service provider inside a static plugin's `register(boot)`.
+   * Registers this registry's service provider inside a plugin's `register(r)`.
    *
-   * @throws {TypeError} When `boot` is not a valid `BootRegisterContext`.
-   * @throws {ZeroError} When `boot` is revoked or the service is already registered.
+   * @throws {TypeError} When `r` is not a valid `Registrar`.
+   * @throws {ZeroError} When `r` is revoked or the service is already registered.
    */
-  attach(boot: BootRegisterContext): void;
+  attach(r: Registrar): void;
   /**
-   * Convenience helper for dynamic plugins: resolves the registry from `ctx` and registers `(key, value)`.
+   * Convenience helper for extensions: resolves the registry from `ctx` and registers `(key, value)`.
    *
    * @throws {TypeError} When `ctx` is invalid or `value` is `undefined`.
    * @throws {ScopedError} With `DUPLICATE_KEY` when `key` is already registered.
@@ -76,7 +76,7 @@ export interface KeyedRegistryDefinition<K, V> {
    */
   register(ctx: MountContext, key: K, value: V): void;
   /**
-   * Convenience helper for dynamic plugins: resolves this registry from `ctx`.
+   * Convenience helper for extensions: resolves this registry from `ctx`.
    *
    * @throws {TypeError} When `ctx` is not a valid `MountContext`.
    * @throws {ZeroError} When `ctx` is revoked or this registry service was not attached.
@@ -85,21 +85,21 @@ export interface KeyedRegistryDefinition<K, V> {
 }
 
 /**
- * Stateless single-token declarative blueprint for an auto-keyed static registry service.
- * Each `Host` that calls `attach(boot)` gets its own isolated registry instance.
+ * Stateless single-token declarative blueprint for an auto-keyed registry service.
+ * Each `Host` that calls `attach(r)` gets its own isolated registry instance.
  */
 export interface AutoKeyedRegistryDefinition<K, V> {
   readonly id: string;
   readonly service: ServiceDefinition<AutoKeyedRegistry<K, V>>;
   /**
-   * Registers this registry's static service provider inside a static plugin's `register(boot)`.
+   * Registers this registry's service provider inside a plugin's `register(r)`.
    *
-   * @throws {TypeError} When `boot` is not a valid `BootRegisterContext`.
-   * @throws {ZeroError} When `boot` is revoked or the service is already registered.
+   * @throws {TypeError} When `r` is not a valid `Registrar`.
+   * @throws {ZeroError} When `r` is revoked or the service is already registered.
    */
-  attach(boot: BootRegisterContext): void;
+  attach(r: Registrar): void;
   /**
-   * Convenience helper for dynamic plugins: resolves the registry from `ctx` and registers `value` using `keyOf`.
+   * Convenience helper for extensions: resolves the registry from `ctx` and registers `value` using `keyOf`.
    *
    * @throws {TypeError} When `ctx` is invalid or `value` is `undefined`.
    * @throws {ScopedError} With `DUPLICATE_KEY` when the extracted key is already registered.
@@ -107,7 +107,7 @@ export interface AutoKeyedRegistryDefinition<K, V> {
    */
   register(ctx: MountContext, value: V): void;
   /**
-   * Convenience helper for dynamic plugins: resolves this registry from `ctx`.
+   * Convenience helper for extensions: resolves this registry from `ctx`.
    *
    * @throws {TypeError} When `ctx` is not a valid `MountContext`.
    * @throws {ZeroError} When `ctx` is revoked or this registry service was not attached.
@@ -116,28 +116,28 @@ export interface AutoKeyedRegistryDefinition<K, V> {
 }
 
 /**
- * Stateless single-token declarative blueprint for a list static registry service.
- * Each `Host` that calls `attach(boot)` gets its own isolated `ScopedList` instance.
+ * Stateless single-token declarative blueprint for a list registry service.
+ * Each `Host` that calls `attach(r)` gets its own isolated `ScopedList` instance.
  */
 export interface ListRegistryDefinition<V> {
   readonly id: string;
   readonly service: ServiceDefinition<ScopedList<V>>;
   /**
-   * Registers this registry's static service provider inside a static plugin's `register(boot)`.
+   * Registers this registry's service provider inside a plugin's `register(r)`.
    *
-   * @throws {TypeError} When `boot` is not a valid `BootRegisterContext`.
-   * @throws {ZeroError} When `boot` is revoked or the service is already registered.
+   * @throws {TypeError} When `r` is not a valid `Registrar`.
+   * @throws {ZeroError} When `r` is revoked or the service is already registered.
    */
-  attach(boot: BootRegisterContext): void;
+  attach(r: Registrar): void;
   /**
-   * Convenience helper for dynamic plugins: resolves the list registry from `ctx` and appends `value`.
+   * Convenience helper for extensions: resolves the list registry from `ctx` and appends `value`.
    *
    * @throws {TypeError} When `ctx` is invalid or `value` is `undefined`.
    * @throws {ZeroError} When `ctx` is revoked or this registry service was not attached.
    */
   add(ctx: MountContext, value: V): void;
   /**
-   * Convenience helper for dynamic plugins: resolves this registry from `ctx`.
+   * Convenience helper for extensions: resolves this registry from `ctx`.
    *
    * @throws {TypeError} When `ctx` is not a valid `MountContext`.
    * @throws {ZeroError} When `ctx` is revoked or this registry service was not attached.
@@ -173,7 +173,7 @@ function createAutoKeyedRegistry<K, V>(
 }
 
 /**
- * Defines a stateless, single-token static registry service backed by `ScopedMap`
+ * Defines a stateless, single-token registry service backed by `ScopedMap`
  * with automatic key extraction (`keyOf`).
  *
  * @throws {TypeError} When `id`, `options`, `options.label`, or `options.keyOf` is invalid.
@@ -184,7 +184,7 @@ export function defineKeyedRegistry<K, V>(
 ): AutoKeyedRegistryDefinition<K, V>;
 
 /**
- * Defines a stateless, single-token static registry service backed by `ScopedMap`
+ * Defines a stateless, single-token registry service backed by `ScopedMap`
  * with explicit keys.
  *
  * @throws {TypeError} When `id`, `options`, or `options.label` is invalid.
@@ -214,9 +214,9 @@ export function defineKeyedRegistry<K, V>(
     return Object.freeze({
       id,
       service,
-      attach(boot: BootRegisterContext): void {
+      attach(r: Registrar): void {
         provideService(
-          boot,
+          r,
           service,
           () => createAutoKeyedRegistry(keyOf, label),
           `AutoKeyedRegistry("${id}").attach()`,
@@ -239,9 +239,9 @@ export function defineKeyedRegistry<K, V>(
   return Object.freeze({
     id,
     service,
-    attach(boot: BootRegisterContext): void {
+    attach(r: Registrar): void {
       provideService(
-        boot,
+        r,
         service,
         () => createScopedMap<K, V>({ label }),
         `KeyedRegistry("${id}").attach()`,
@@ -261,7 +261,7 @@ export function defineKeyedRegistry<K, V>(
 }
 
 /**
- * Defines a stateless, single-token static registry service backed by `ScopedList`.
+ * Defines a stateless, single-token registry service backed by `ScopedList`.
  *
  * @throws {TypeError} When `id` is not a non-empty trimmed string.
  */
@@ -274,9 +274,9 @@ export function defineListRegistry<V>(
   return Object.freeze({
     id,
     service,
-    attach(boot: BootRegisterContext): void {
+    attach(r: Registrar): void {
       provideService(
-        boot,
+        r,
         service,
         () => createScopedList<V>(),
         `ListRegistry("${id}").attach()`,
