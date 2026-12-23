@@ -1,6 +1,22 @@
 # Zero 组合原语
 
-这些工具通过 `@escyezi/zero` 公开入口导出，全部在内存中工作。每份蓝图只定义一个令牌，在各 Host 内通过 `attach(r)` 调用 `r.service` 创建独立实例。
+这些工具通过 `@escyezi/zero` 公开入口导出，全部在内存中工作。注册表、管道和事件总线的蓝图各定义一个服务令牌，通过 `attach(r)` 在各 Host 内创建独立实例。
+
+## 只声明扩展的插件
+
+[`defineExtension(setup)`](extension/index.ts) 返回标准的 `PluginRegister`，等价于 `(r) => r.ext(setup)`。调用方仍从清单读取插件 ID，组装 `{ id, register }`。例如，[计数器插件](../../example/counter/plugin.ts) 可以这样写。
+
+```ts
+import { defineExtension } from "@escyezi/zero";
+import { commands } from "../commands.ts";
+
+export default defineExtension((ctx) => {
+  let count = 0;
+  commands.register(ctx, "ping", () => String(++count));
+});
+```
+
+Host 在每次挂载时执行一次同步的 `setup(ctx)`，所以卸载后重挂会得到新的计数器。`ctx` 只在回调期间有效。返回 Promise 会触发 `ASYNC_NOT_SUPPORTED` 并回滚挂载。需要声明服务、任务或多个扩展回调时，直接使用 [`register(r)`](../layer0/README.md)。
 
 ## 选择登记位置
 

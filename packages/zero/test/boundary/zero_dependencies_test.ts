@@ -113,6 +113,7 @@ describe("@escyezi/zero zero-dependency boundary", () => {
       "createScopedList",
       "createScopedMap",
       "defineEventBus",
+      "defineExtension",
       "defineKeyedRegistry",
       "defineListRegistry",
       "definePipeline",

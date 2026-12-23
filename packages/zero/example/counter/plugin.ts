@@ -1,8 +1,8 @@
-import type { Registrar } from "@escyezi/zero";
+import { defineExtension } from "@escyezi/zero";
 import { commands } from "../commands.ts";
 
-/** Each registration owns an independent counter. */
-export default function register(r: Registrar) {
+/** Each mount owns an independent counter. */
+export default defineExtension((ctx) => {
   let count = 0;
-  r.ext((ctx) => commands.register(ctx, "ping", () => String(++count)));
-}
+  commands.register(ctx, "ping", () => String(++count));
+});
