@@ -1,0 +1,14 @@
+[plugins]
+# Set a plugin to false to skip its configuration and entry module.
+stats = true
+
+[greeting]
+prefix = "你好"
+
+[counter]
+step = 1
+
+[aliases]
+hi = "hello"
+p = "ping"
+"?" = "help"

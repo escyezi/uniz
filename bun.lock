@@ -10,6 +10,22 @@
         "oxlint": "1.88.0",
       },
     },
+    "apps/example": {
+      "name": "@escyezi/example",
+      "dependencies": {
+        "@escyezi/half": "workspace:*",
+        "@escyezi/zero": "workspace:*",
+        "valibot": "1.5.0",
+      },
+    },
+    "packages/half": {
+      "name": "@escyezi/half",
+      "version": "0.1.0",
+      "dependencies": {
+        "@escyezi/zero": "workspace:*",
+        "valibot": "1.5.0",
+      },
+    },
     "packages/zero": {
       "name": "@escyezi/zero",
       "version": "0.1.0",
@@ -25,6 +41,10 @@
     "@emnapi/runtime": ["@emnapi/runtime@1.11.2", "", { "dependencies": { "tslib": "^2.4.0" } }, "sha512-kyOl3X0DuTiT1h2ft8r2fYO8JYtU9a9Xis/zBSiGArNaagCOWx90N1k2wxp18czFDH+OgcWGb5ZP/XMt3dcyPA=="],
 
     "@emnapi/wasi-threads": ["@emnapi/wasi-threads@1.2.2", "", { "dependencies": { "tslib": "^2.4.0" } }, "sha512-c95qOXkHdydNKhscBTebqEC1CVAZpyqOfVfBzQ1qgzyl3gfeldUjIggDbIZgDKsHLgnsM+igH7TJ/eAasaVuMA=="],
+
+    "@escyezi/example": ["@escyezi/example@workspace:apps/example"],
+
+    "@escyezi/half": ["@escyezi/half@workspace:packages/half"],
 
     "@escyezi/zero": ["@escyezi/zero@workspace:packages/zero"],
 
@@ -193,6 +213,8 @@
     "unbash": ["unbash@6.0.6", "", {}, "sha512-1PnNuUgmJofwJNBuwpzV2EbopxyF+Y2lx25oQQ/PnVHGXLrWKUOQKrZXK7es5eg1vPjprbpu7NBDSegtfryHdw=="],
 
     "undici-types": ["undici-types@8.9.0", "", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
+
+    "valibot": ["valibot@1.5.0", "", { "peerDependencies": { "typescript": ">=5" }, "optionalPeers": ["typescript"] }, "sha512-nil6AkP2TChWL43Z5uJ6GTxX01CUA+g8LWUM+N/rB9NBbkUMaUsi9PUNzlUPgoKASgmx9f7eGOYpJ04/fSa6FQ=="],
 
     "walk-up-path": ["walk-up-path@4.0.0", "", {}, "sha512-3hu+tD8YzSLGuFYtPRb48vdhKMi0KQV5sn+uWr8+7dMEq/2G/dtLrdDinkLjqq5TIbIBjYJ4Ax/n3YiaW7QM8A=="],
 

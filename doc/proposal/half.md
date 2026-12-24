@@ -1,5 +1,7 @@
  # Half 通用应用框架初步提案
 
+当前 [Half MVP](../../packages/half/README.md) 和 [命令行示例](../../apps/example/README.md) 可在仓库根目录用 `bun run example` 运行。示例试用了独立的 `config.ts` 和 Valibot，配置声明与 Supervisor 的接口仍可调整。
+
 ## 定位
 
 **Half 是架构上的应用层（Layer 3），以独立包 `@escyezi/half` 放在 `packages/half`。** Half 取意于从 0 到 1 的中间一步。

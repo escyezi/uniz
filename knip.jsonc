@@ -4,6 +4,16 @@
   "ignoreExportsUsedInFile": true,
   "ignore": ["doc/**"],
   "workspaces": {
+    "apps/example": {
+      "includeEntryExports": false,
+      "entry": ["main.ts!", "plugins/*/plugin.ts!", "plugins/*/config.ts!"],
+      "project": ["*.ts!", "plugins/**/*.ts!"],
+    },
+    "packages/half": {
+      "includeEntryExports": false,
+      "entry": ["src/index.ts!"],
+      "project": ["src/**/*.ts!"],
+    },
     "packages/zero": {
       "includeEntryExports": false,
       "entry": ["src/index.ts!"],

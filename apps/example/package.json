@@ -1,0 +1,15 @@
+{
+  "name": "@escyezi/example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun main.ts",
+    "lint": "bun check -p . && oxlint --import-plugin -D import/no-cycle --deny-warnings .",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@escyezi/half": "workspace:*",
+    "@escyezi/zero": "workspace:*",
+    "valibot": "1.5.0"
+  }
+}

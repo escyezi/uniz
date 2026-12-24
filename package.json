@@ -5,10 +5,11 @@
   "packageManager": "bun@1.4.5",
   "workspaces": ["apps/*", "packages/*"],
   "scripts": {
-    "fmt": "bun fmt \"packages/zero/**/*.ts\"",
+    "example": "bun apps/example/main.ts",
+    "fmt": "bun fmt \"packages/*/**/*.ts\" \"apps/*/**/*.ts\"",
     "deadcode": "knip-bun --production",
-    "lint": "bun run fmt --check && bun --cwd packages/zero lint && bun run deadcode",
-    "test": "bun --cwd packages/zero test"
+    "lint": "bun run fmt --check && bun --cwd packages/zero lint && bun --cwd packages/half lint && bun --cwd apps/example lint && bun run deadcode",
+    "test": "bun --cwd packages/zero test && bun --cwd packages/half test && bun --cwd apps/example test"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",
